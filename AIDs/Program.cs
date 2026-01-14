@@ -140,7 +140,24 @@ if (apiDocPlugin != null)
     }
 }
 
-// 获取测试执行器
+// 获取测试执行器，尝试传递 MCP Client
+IMcpClient? mcpClient = null;
+try
+{
+    // PluginManager 中没有 GetMcpClient 方法
+    // 使用 GetPlugin 方法获取已加载的 MCP 服务（如果存在）
+    var mcpPlugin = pluginManager.GetPlugin<McpPlugin>("CryptoService");
+    if (mcpPlugin != null)
+    {
+        // 如果需要从 McpPlugin 中提取 client，可以在这里进行
+        // 当前 TestExecutorPlugin 不需要 MCP client 参数
+    }
+}
+catch (Exception ex)
+{
+    LogWarn("MCP", $"无法获取 MCP 客户端: {ex.Message}");
+}
+
 var testExecutorPlugin = new TestExecutorPlugin();
 var planStorageService = new TestPlanStorageService(AppContext.BaseDirectory);
 
@@ -191,10 +208,10 @@ API测试专家。文档已加载。
 1. GetCurrentDocument()
 2. GenerateClarificationQuestions(需求,文档)；若无问题，直接生成计划
 3. TestPlanner.GenerateTestPlan(需求,文档,回答)
-4. **必须调用 PlanPersistence.SaveTestPlanAsync 保存生成的测试计划**
+4. **仅展示生成的测试计划内容，等待用户确认是否保存**
 
-禁止：执行测试；等待用户确认；调用 ExecuteTestPlan/ConfirmTestPlan。
-输出中仅提供已保存文件路径和测试计划摘要。
+禁止：自动保存测试计划；自动执行测试；调用 SaveTestPlanAsync/ExecuteTestPlan/ConfirmTestPlan。
+输出中仅提供测试计划详细内容和说明。用户确认后会通过 save-plan 命令手动保存。
 "
     : "API测试专家。先用LoadApiDocumentFromUrl加载文档。";
 
@@ -218,6 +235,7 @@ Console.WriteLine("│  img <图片路径> [描述]   分析图片并生成测�
 Console.WriteLine("│  plugins                 列出已加载的插件                     │");
 Console.WriteLine("│  add-mcp <名称> <命令>   动态添加 MCP 服务                    │");
 Console.WriteLine("│  list-plans              列出已保存的测试计划                 │");
+Console.WriteLine("│  save-plan [名称]        保存最近生成的测试计划               │");
 Console.WriteLine("│  run-plan <名称>         执行测试计划                         │");
 Console.WriteLine("│  clear                   清空对话历史                         │");
 Console.WriteLine("│  status                  查看当前状态                         │");
@@ -292,6 +310,7 @@ void ShowHelp()
     Console.WriteLine("│     add-mcp <名> <命令>  动态添加 MCP 服务                    │");
     Console.WriteLine("│                                                              │");
     Console.WriteLine("│  📋 测试计划:                                                 │");
+    Console.WriteLine("│     save-plan [名称]     保存最近生成的测试计划               │");
     Console.WriteLine("│     list-plans           列出所有测试计划                     │");
     Console.WriteLine("│     run-plan <名称>      执行指定计划                         │");
     Console.WriteLine("│                                                              │");
@@ -320,6 +339,7 @@ if (args.Length >= 2 && string.Equals(args[0], "run-plan", StringComparison.Ordi
 // ============================================================
 const int MAX_HISTORY_MESSAGES = 6;
 int messageCount = 0;
+string? lastGeneratedPlanJson = null;  // 跟踪最近生成的测试计划
 
 while (true)
 {
@@ -466,6 +486,42 @@ while (true)
         continue;
     }
 
+    // save-plan 命令 - 保存最近生成的测试计划
+    if (userInput.StartsWith("save-plan", StringComparison.OrdinalIgnoreCase))
+    {
+        if (string.IsNullOrEmpty(lastGeneratedPlanJson))
+        {
+            LogWarn("保存", "没有可保存的测试计划，请先生成测试计划");
+            Console.WriteLine();
+            continue;
+        }
+
+        var parts = userInput.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        var planName = parts.Length > 1 ? parts[1] : null;
+
+        try
+        {
+            LogInfo("保存", "正在保存测试计划...");
+            var filePath = await planStorageService.SavePlanJsonAsync(lastGeneratedPlanJson, planName);
+            LogSuccess("保存", $"测试计划已保存至: {filePath}");
+            
+            // 生成运行脚本
+            var scripts = planStorageService.GenerateRunnerScripts(filePath);
+            LogInfo("脚本", $"已生成运行脚本:");
+            Console.WriteLine($"  • Windows: {scripts.cmdPath}");
+            Console.WriteLine($"  • Linux/Mac: {scripts.shPath}");
+            
+            // 清空已保存的计划
+            lastGeneratedPlanJson = null;
+        }
+        catch (Exception ex)
+        {
+            LogError("保存", $"保存失败: {ex.Message}");
+        }
+        Console.WriteLine();
+        continue;
+    }
+
     // img 命令 - 图片分析
     if (userInput.StartsWith("img ", StringComparison.OrdinalIgnoreCase))
     {
@@ -535,6 +591,9 @@ while (true)
 
                 Console.WriteLine("\n");
                 history.AddAssistantMessage(full.ToString());
+
+                // 保存最近生成的测试计划
+                lastGeneratedPlanJson = full.ToString();
             }
             else
             {
@@ -563,16 +622,6 @@ while (true)
         messageCount = recentMessages.Count / 2;
         LogInfo("系统", $"已清理，保留 {messageCount} 轮对话");
         Console.WriteLine();
-    }
-
-    // 确认指令
-    if (userInput.Trim() is "1" ||
-        userInput.Trim().Equals("确认", StringComparison.OrdinalIgnoreCase) ||
-        userInput.Trim().Equals("执行", StringComparison.OrdinalIgnoreCase))
-    {
-        LogWarn("系统", "已禁用确认/执行流程，测试计划会自动保存");
-        Console.WriteLine();
-        continue;
     }
 
     // 普通对话
@@ -628,7 +677,11 @@ while (true)
     }
 
     Console.WriteLine("\n");
-    history.AddAssistantMessage(fullResponse.ToString());
+    var responseText = fullResponse.ToString();
+    history.AddAssistantMessage(responseText);
+    
+    // 尝试从响应中提取测试计划 JSON
+    TryExtractTestPlan(responseText, ref lastGeneratedPlanJson);
 }
 
 // 清理资源
@@ -637,7 +690,7 @@ LogInfo("系统", "正在清理资源...");
 await pluginManager.DisposeAsync();
 LogSuccess("系统", "资源清理完成");
 Console.WriteLine();
-Console.WriteLine("👋 感谢使用 AIDs Agent，再见！");
+Console.WriteLine("👋 感谢使用 AIds Agent，再见！");
 Console.WriteLine();
 
 // ============================================================
@@ -687,4 +740,33 @@ static string TruncatePath(string path, int maxLength)
 {
     if (path.Length <= maxLength) return path;
     return "..." + path[^(maxLength - 3)..];
+}
+
+static void TryExtractTestPlan(string responseText, ref string? lastGeneratedPlanJson)
+{
+    try
+    {
+        // 尝试从响应提取 JSON（支持 markdown 代码块）
+        var jsonStart = responseText.IndexOf('{');
+        var jsonEnd = responseText.LastIndexOf('}');
+        
+        if (jsonStart >= 0 && jsonEnd > jsonStart)
+        {
+            var potentialJson = responseText.Substring(jsonStart, jsonEnd - jsonStart + 1);
+            
+            // 验证是否为有效的测试计划 JSON
+            var testPlan = JsonSerializer.Deserialize<TestPlan>(potentialJson);
+            if (testPlan?.Steps != null && testPlan.Steps.Count > 0)
+            {
+                lastGeneratedPlanJson = potentialJson;
+                Console.WriteLine();
+                LogSuccess("提示", "检测到测试计划，如需保存请输入: save-plan [计划名称]");
+                Console.WriteLine();
+            }
+        }
+    }
+    catch
+    {
+        // 无法提取或验证失败，忽略
+    }
 }

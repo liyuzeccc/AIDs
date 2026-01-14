@@ -6,19 +6,111 @@ using Microsoft.SemanticKernel;
 namespace AIDs.Testing.Plugins;
 
 /// <summary>
-/// 加密工具插件 - 提供 AES 加密/解密和 HMACSHA256 签名功能
-/// 用于测试脚本中需要加密的场景
+/// 加密工具插件 - 提供 AES 加密/解密和 HMACSHA256 签名等功能
+/// 用于测试脚本或任何需要加密的场景
 /// </summary>
 public sealed class CryptoPlugin
 {
+    private const int SaltSize = 16;
+    private const int IvSize = 16;
+    private const int KeySize = 32; // AES-256
+    private const int Pbkdf2Iterations = 100000;
+
+    #region PBKDF2 加密/解密（推荐）
+
     /// <summary>
-    /// AES-CBC 加密（Base64 输出）
+    /// 使用 PBKDF2 密钥派生 + AES-256-CBC 加密
+    /// </summary>
+    [KernelFunction, Description("使用 AES-256-CBC 模式加密文本，使用 PBKDF2-HMAC-SHA256 从密码派生密钥。输出格式：Base64(Salt[16] + IV[16] + CipherText)")]
+    public string AesEncryptWithPassword(
+        [Description("要加密的明文")] string plainText,
+        [Description("加密密码，将通过 PBKDF2 派生为 AES-256 密钥")] string password)
+    {
+        // 生成随机 Salt 和 IV
+        var salt = RandomNumberGenerator.GetBytes(SaltSize);
+        var iv = RandomNumberGenerator.GetBytes(IvSize);
+        
+        // 使用 PBKDF2 从密码派生 AES-256 密钥
+        var key = Rfc2898DeriveBytes.Pbkdf2(
+            Encoding.UTF8.GetBytes(password),
+            salt,
+            Pbkdf2Iterations,
+            HashAlgorithmName.SHA256,
+            KeySize);
+
+        // AES-256-CBC 加密
+        using var aes = Aes.Create();
+        aes.Key = key;
+        aes.IV = iv;
+        aes.Mode = CipherMode.CBC;
+        aes.Padding = PaddingMode.PKCS7;
+
+        using var encryptor = aes.CreateEncryptor();
+        var plainBytes = Encoding.UTF8.GetBytes(plainText);
+        var cipherBytes = encryptor.TransformFinalBlock(plainBytes, 0, plainBytes.Length);
+
+        // 拼接 Salt + IV + CipherText
+        var combined = new byte[salt.Length + iv.Length + cipherBytes.Length];
+        Buffer.BlockCopy(salt, 0, combined, 0, salt.Length);
+        Buffer.BlockCopy(iv, 0, combined, salt.Length, iv.Length);
+        Buffer.BlockCopy(cipherBytes, 0, combined, salt.Length + iv.Length, cipherBytes.Length);
+
+        return Convert.ToBase64String(combined);
+    }
+
+    /// <summary>
+    /// 使用 PBKDF2 密钥派生 + AES-256-CBC 解密
+    /// </summary>
+    [KernelFunction, Description("使用 AES-256-CBC 模式解密密文，使用 PBKDF2-HMAC-SHA256 从密码派生密钥。输入格式：Base64(Salt[16] + IV[16] + CipherText)")]
+    public string AesDecryptWithPassword(
+        [Description("Base64 编码的密文，格式为 Salt(16) + IV(16) + CipherText")] string cipherText,
+        [Description("解密密码，将通过 PBKDF2 派生为 AES-256 密钥")] string password)
+    {
+        // 解码 Base64
+        var allBytes = Convert.FromBase64String(cipherText);
+        
+        // 验证最小长度
+        if (allBytes.Length < SaltSize + IvSize + 16)
+            throw new ArgumentException("密文格式不正确，长度不足");
+
+        // 提取 Salt、IV 和密文
+        var salt = allBytes[..SaltSize];
+        var iv = allBytes[SaltSize..(SaltSize + IvSize)];
+        var actualCipher = allBytes[(SaltSize + IvSize)..];
+
+        // 使用 PBKDF2 从密码派生 AES-256 密钥
+        var key = Rfc2898DeriveBytes.Pbkdf2(
+            Encoding.UTF8.GetBytes(password),
+            salt,
+            Pbkdf2Iterations,
+            HashAlgorithmName.SHA256,
+            KeySize);
+
+        // AES-256-CBC 解密
+        using var aes = Aes.Create();
+        aes.Key = key;
+        aes.IV = iv;
+        aes.Mode = CipherMode.CBC;
+        aes.Padding = PaddingMode.PKCS7;
+
+        using var decryptor = aes.CreateDecryptor();
+        var plainBytes = decryptor.TransformFinalBlock(actualCipher, 0, actualCipher.Length);
+        
+        return Encoding.UTF8.GetString(plainBytes);
+    }
+
+    #endregion
+
+    #region 传统 AES 加密/解密（需要提供密钥）
+
+    /// <summary>
+    /// AES-CBC 加密（Base64 编码）
     /// </summary>
     [KernelFunction, Description("使用 AES-CBC 模式加密文本，返回 Base64 编码的密文")]
     public string AesEncrypt(
         [Description("要加密的明文")] string plainText,
         [Description("AES 密钥（16/24/32字节对应128/192/256位），支持 Base64 或 UTF-8 字符串")] string key,
-        [Description("初始向量 IV（16字节），支持 Base64 或 UTF-8 字符串。留空则自动生成并附加到密文前")] string? iv = null)
+        [Description("初始向量 IV（16字节），支持 Base64 或 UTF-8 字符串，留空则自动生成并附加到密文前")] string? iv = null)
     {
         var keyBytes = ParseKeyOrIv(key, 16, 32);
         byte[] ivBytes;
@@ -46,7 +138,7 @@ public sealed class CryptoPlugin
 
         if (prependIv)
         {
-            // IV + 密文，便于解密时提取
+            // IV + 密文，用于解密时提取
             var result = new byte[ivBytes.Length + cipherBytes.Length];
             Buffer.BlockCopy(ivBytes, 0, result, 0, ivBytes.Length);
             Buffer.BlockCopy(cipherBytes, 0, result, ivBytes.Length, cipherBytes.Length);
@@ -63,7 +155,7 @@ public sealed class CryptoPlugin
     public string AesDecrypt(
         [Description("Base64 编码的密文")] string cipherTextBase64,
         [Description("AES 密钥（16/24/32字节）")] string key,
-        [Description("初始向量 IV（16字节）。如果加密时 IV 附加在密文前，则留空")] string? iv = null)
+        [Description("初始向量 IV（16字节），留空则从密文前部提取")] string? iv = null)
     {
         var keyBytes = ParseKeyOrIv(key, 16, 32);
         var cipherBytes = Convert.FromBase64String(cipherTextBase64);
@@ -96,10 +188,14 @@ public sealed class CryptoPlugin
         return Encoding.UTF8.GetString(plainBytes);
     }
 
+    #endregion
+
+    #region AES-GCM 加密/解密（推荐用于新项目）
+
     /// <summary>
-    /// AES-GCM 加密（更安全，自带认证）
+    /// AES-GCM 加密（带认证和完整性校验）
     /// </summary>
-    [KernelFunction, Description("使用 AES-GCM 模式加密文本，返回 Base64 编码的结果（包含 nonce + tag + 密文）")]
+    [KernelFunction, Description("使用 AES-GCM 模式加密文本，返回 Base64 编码的结果（格式：nonce + tag + 密文）")]
     public string AesGcmEncrypt(
         [Description("要加密的明文")] string plainText,
         [Description("AES 密钥（16/24/32字节）")] string key)
@@ -127,13 +223,13 @@ public sealed class CryptoPlugin
     /// </summary>
     [KernelFunction, Description("使用 AES-GCM 模式解密 Base64 编码的密文")]
     public string AesGcmDecrypt(
-        [Description("Base64 编码的密文（包含 nonce + tag + 密文）")] string cipherTextBase64,
+        [Description("Base64 编码的密文（格式：nonce + tag + 密文）")] string cipherTextBase64,
         [Description("AES 密钥（16/24/32字节）")] string key)
     {
         var keyBytes = ParseKeyOrIv(key, 16, 32);
         var data = Convert.FromBase64String(cipherTextBase64);
 
-        if (data.Length < 28) // 12 + 16 至少
+        if (data.Length < 28) // 12 + 16 最小
             throw new ArgumentException("密文格式不正确");
 
         var nonce = data[..12];
@@ -147,14 +243,18 @@ public sealed class CryptoPlugin
         return Encoding.UTF8.GetString(plainBytes);
     }
 
+    #endregion
+
+    #region 哈希和签名
+
     /// <summary>
     /// HMAC-SHA256 签名
     /// </summary>
     [KernelFunction, Description("使用 HMAC-SHA256 对消息进行签名，返回 Base64 或 Hex 格式")]
     public string HmacSha256Sign(
         [Description("要签名的消息")] string message,
-        [Description("HMAC 密钥，支持 Base64 或 UTF-8 字符串")] string key,
-        [Description("输出格式：base64 或 hex，默认 base64")] string outputFormat = "base64")
+        [Description("HMAC 密钥（支持 Base64 或 UTF-8 字符串）")] string key,
+        [Description("输出格式（base64 或 hex，默认 base64）")] string outputFormat = "base64")
     {
         var keyBytes = TryParseBase64(key) ?? Encoding.UTF8.GetBytes(key);
         var messageBytes = Encoding.UTF8.GetBytes(message);
@@ -204,7 +304,7 @@ public sealed class CryptoPlugin
     }
 
     /// <summary>
-    /// MD5 哈希（仅用于兼容旧系统，不推荐安全场景）
+    /// MD5 哈希（仅用于兼容旧系统，不推荐用于安全场景）
     /// </summary>
     [KernelFunction, Description("计算 MD5 哈希值（仅用于兼容旧系统）")]
     public string Md5Hash(
@@ -220,6 +320,10 @@ public sealed class CryptoPlugin
             _ => Convert.ToHexString(hash).ToLowerInvariant()
         };
     }
+
+    #endregion
+
+    #region 密钥生成和 API 签名
 
     /// <summary>
     /// 生成随机密钥
@@ -239,14 +343,14 @@ public sealed class CryptoPlugin
     }
 
     /// <summary>
-    /// 生成时间戳签名（常见 API 签名格式）
+    /// 生成带时间戳签名（适用于 API 签名模式）
     /// </summary>
-    [KernelFunction, Description("生成带时间戳的 API 签名，格式：HMAC-SHA256(method + path + timestamp + body)")]
+    [KernelFunction, Description("生成带时间戳的 API 签名（格式：HMAC-SHA256(method + path + timestamp + body)）")]
     public string GenerateApiSignature(
         [Description("HTTP 方法（GET/POST等）")] string method,
         [Description("请求路径（如 /api/v1/users）")] string path,
         [Description("HMAC 密钥")] string secretKey,
-        [Description("请求体（可选，GET 请求可留空）")] string? body = null,
+        [Description("请求体（可选，GET 请求留空）")] string? body = null,
         [Description("时间戳（Unix 秒），留空则使用当前时间")] long? timestamp = null)
     {
         var ts = timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -259,6 +363,10 @@ public sealed class CryptoPlugin
             signature
         });
     }
+
+    #endregion
+
+    #region Base64 编解码
 
     /// <summary>
     /// Base64 编码
@@ -277,6 +385,26 @@ public sealed class CryptoPlugin
     {
         return Encoding.UTF8.GetString(Convert.FromBase64String(base64Text));
     }
+
+    /// <summary>
+    /// URL 编码
+    /// </summary>
+    [KernelFunction, Description("将文本进行 URL 编码")]
+    public string UrlEncode([Description("要编码的文本")] string text)
+    {
+        return Uri.EscapeDataString(text);
+    }
+
+    /// <summary>
+    /// URL 解码
+    /// </summary>
+    [KernelFunction, Description("将 URL 编码的文本解码")]
+    public string UrlDecode([Description("URL 编码的文本")] string text)
+    {
+        return Uri.UnescapeDataString(text);
+    }
+
+    #endregion
 
     #region 辅助方法
 

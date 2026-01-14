@@ -1,6 +1,7 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ModelContextProtocol.Server;
 using NLog.Extensions.Logging;
 using System.ComponentModel;
@@ -20,6 +21,8 @@ public static class Program
 
     public static async Task Main(string[] args)
     {
+        var cryptoTools = new CryptoTools(NullLogger<CryptoTools>.Instance);
+        var ss =await cryptoTools.AesDecryptAsync("tDRSmR/gU/POn0AjbnFqkQ8Pit2ZjZxiBor4vgDnSOnWvCkN8yhcFuBoFwWPRO/w", "pdrgnahe");
         // 设置 UTF-8 编码
         Console.InputEncoding = Encoding.UTF8;
         Console.OutputEncoding = Encoding.UTF8;
@@ -212,17 +215,17 @@ public static class Program
         {
             var password = "pdrgnahe";
             var plainText = "Hello, World!";
-            
+
             var salt = RandomNumberGenerator.GetBytes(16);
             var iv = RandomNumberGenerator.GetBytes(16);
-            
+
             var key = Rfc2898DeriveBytes.Pbkdf2(
                 Encoding.UTF8.GetBytes(password),
                 salt,
                 100000,
                 HashAlgorithmName.SHA256,
                 32);
-            
+
             using var aes = Aes.Create();
             aes.Key = key;
             aes.IV = iv;
@@ -232,7 +235,7 @@ public static class Program
             using var encryptor = aes.CreateEncryptor();
             var plainBytes = Encoding.UTF8.GetBytes(plainText);
             var cipherBytes = encryptor.TransformFinalBlock(plainBytes, 0, plainBytes.Length);
-            
+
             var combined = new byte[salt.Length + iv.Length + cipherBytes.Length];
             Buffer.BlockCopy(salt, 0, combined, 0, salt.Length);
             Buffer.BlockCopy(iv, 0, combined, salt.Length, iv.Length);
@@ -243,14 +246,14 @@ public static class Program
             var extractedSalt = allBytes[..16];
             var extractedIv = allBytes[16..32];
             var cipher = allBytes[32..];
-            
+
             var decryptKey = Rfc2898DeriveBytes.Pbkdf2(
                 Encoding.UTF8.GetBytes(password),
                 extractedSalt,
                 100000,
                 HashAlgorithmName.SHA256,
                 32);
-            
+
             using var aes2 = Aes.Create();
             aes2.Key = decryptKey;
             aes2.IV = extractedIv;
@@ -260,7 +263,7 @@ public static class Program
             using var decryptor = aes2.CreateDecryptor();
             var decryptedBytes = decryptor.TransformFinalBlock(cipher, 0, cipher.Length);
             var decrypted = Encoding.UTF8.GetString(decryptedBytes);
-            
+
             if (decrypted != plainText) throw new Exception("解密结果不匹配");
             if (allBytes.Length != 16 + 16 + cipherBytes.Length) throw new Exception("密文结构不正确");
         }, ref passed, ref failed);
@@ -278,7 +281,7 @@ public static class Program
         {
             var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes("Hello"));
             if (encoded != "SGVsbG8=") throw new Exception("编码结果不正确");
-            
+
             var decoded = Encoding.UTF8.GetString(Convert.FromBase64String("SGVsbG8="));
             if (decoded != "Hello") throw new Exception("解码结果不正确");
         }, ref passed, ref failed);
@@ -327,7 +330,7 @@ public class CryptoTools
     private const int Pbkdf2Iterations = 100000;
 
     private readonly ILogger<CryptoTools> _logger;
-    
+
     public CryptoTools(ILogger<CryptoTools> logger)
     {
         _logger = logger;
@@ -340,18 +343,18 @@ public class CryptoTools
         [Description("加密密码，将通过 PBKDF2 派生为 AES-256 密钥")] string password)
     {
         var encryptLogger = NLog.LogManager.GetLogger("AIDs.Mcp.Crypto.CryptoTools.AesEncrypt");
-        
+
         try
         {
             _logger.LogInformation("🔐 开始 AES-256 加密操作，明文长度: {PlainTextLength} 字符", plainText.Length);
-            
+
             // 1. 生成随机 Salt 和 IV
             var salt = RandomNumberGenerator.GetBytes(SaltSize);
             var iv = RandomNumberGenerator.GetBytes(IvSize);
-            
-            _logger.LogDebug("生成随机值 - Salt: {SaltHex}, IV: {IvHex}", 
+
+            _logger.LogDebug("生成随机值 - Salt: {SaltHex}, IV: {IvHex}",
                 Convert.ToHexString(salt), Convert.ToHexString(iv));
-            
+
             // 2. 使用 PBKDF2 从密码派生 AES-256 密钥
             var key = Rfc2898DeriveBytes.Pbkdf2(
                 Encoding.UTF8.GetBytes(password),
@@ -360,7 +363,7 @@ public class CryptoTools
                 HashAlgorithmName.SHA256,
                 KeySize);
 
-            _logger.LogDebug("✅ PBKDF2 密钥派生完成，迭代次数: {Iterations}, 密钥长度: {KeySize} bytes", 
+            _logger.LogDebug("✅ PBKDF2 密钥派生完成，迭代次数: {Iterations}, 密钥长度: {KeySize} bytes",
                 Pbkdf2Iterations, KeySize);
 
             // 3. AES-256-CBC 加密
@@ -374,7 +377,7 @@ public class CryptoTools
             var plainBytes = Encoding.UTF8.GetBytes(plainText);
             var cipherBytes = encryptor.TransformFinalBlock(plainBytes, 0, plainBytes.Length);
 
-            _logger.LogDebug("✅ AES 加密完成 - 明文: {PlainLen} bytes → 密文: {CipherLen} bytes", 
+            _logger.LogDebug("✅ AES 加密完成 - 明文: {PlainLen} bytes → 密文: {CipherLen} bytes",
                 plainBytes.Length, cipherBytes.Length);
 
             // 4. 拼接 Salt + IV + CipherText
@@ -385,7 +388,7 @@ public class CryptoTools
 
             // 记录 combined 详细信息到专用日志文件
             var base64Result = Convert.ToBase64String(combined);
-            
+
             encryptLogger.Info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
             encryptLogger.Info("🔐 AES-256-CBC 加密详细信息");
             encryptLogger.Info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -404,7 +407,7 @@ public class CryptoTools
             encryptLogger.Info($"🔐 密钥派生: PBKDF2-HMAC-SHA256");
             encryptLogger.Info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
-            _logger.LogInformation("✅ AES-256 加密成功，输出长度: {OutputLen} bytes, Base64长度: {Base64Len} chars", 
+            _logger.LogInformation("✅ AES-256 加密成功，输出长度: {OutputLen} bytes, Base64长度: {Base64Len} chars",
                 combined.Length, base64Result.Length);
 
             // 5. Base64 编码并返回详细信息
@@ -445,15 +448,15 @@ public class CryptoTools
         try
         {
             _logger.LogInformation("🔓 开始 AES-256 解密操作，密文长度: {CipherTextLength} 字符", cipherText.Length);
-            
+
             // 解码 Base64
             var allBytes = Convert.FromBase64String(cipherText);
             _logger.LogDebug("Base64 解码完成，总字节数: {TotalBytes}", allBytes.Length);
-            
+
             // 验证最小长度（Salt + IV + 至少 1 个加密块）
             if (allBytes.Length < SaltSize + IvSize + 16)
             {
-                _logger.LogWarning("❌ 密文格式不正确，长度不足: {Length} bytes (最小需要: {MinLen} bytes)", 
+                _logger.LogWarning("❌ 密文格式不正确，长度不足: {Length} bytes (最小需要: {MinLen} bytes)",
                     allBytes.Length, SaltSize + IvSize + 16);
                 throw new ArgumentException("密文格式不正确，长度不足");
             }
@@ -463,7 +466,7 @@ public class CryptoTools
             var iv = allBytes[SaltSize..(SaltSize + IvSize)];
             var actualCipher = allBytes[(SaltSize + IvSize)..];
 
-            _logger.LogDebug("提取组件 - Salt: {SaltHex}, IV: {IvHex}, Cipher长度: {CipherLen} bytes", 
+            _logger.LogDebug("提取组件 - Salt: {SaltHex}, IV: {IvHex}, Cipher长度: {CipherLen} bytes",
                 Convert.ToHexString(salt), Convert.ToHexString(iv), actualCipher.Length);
 
             // 使用 PBKDF2 从密码派生 AES-256 密钥
@@ -485,9 +488,9 @@ public class CryptoTools
 
             using var decryptor = aes.CreateDecryptor();
             var plainBytes = decryptor.TransformFinalBlock(actualCipher, 0, actualCipher.Length);
-            
+
             _logger.LogInformation("✅ AES-256 解密成功，明文: {PlainLen} ", Encoding.UTF8.GetString(plainBytes));
-            
+
             return new
             {
                 success = true,
@@ -512,21 +515,21 @@ public class CryptoTools
     {
         try
         {
-            _logger.LogInformation("🔏 开始 HMAC-SHA256 签名，消息长度: {MsgLen} 字符，格式: {Format}", 
+            _logger.LogInformation("🔏 开始 HMAC-SHA256 签名，消息长度: {MsgLen} 字符，格式: {Format}",
                 message.Length, format);
-            
+
             var keyBytes = CryptoHelpers.TryParseBase64(key) ?? Encoding.UTF8.GetBytes(key);
             _logger.LogDebug("密钥解析完成，密钥长度: {KeyLen} bytes", keyBytes.Length);
-            
+
             var hash = HMACSHA256.HashData(keyBytes, Encoding.UTF8.GetBytes(message));
 
             var signature = format == "hex"
                 ? Convert.ToHexString(hash).ToLowerInvariant()
                 : Convert.ToBase64String(hash);
 
-            _logger.LogInformation("✅ HMAC-SHA256 签名完成，签名长度: {SigLen} chars, 格式: {Format}", 
+            _logger.LogInformation("✅ HMAC-SHA256 签名完成，签名长度: {SigLen} chars, 格式: {Format}",
                 signature.Length, format);
-            
+
             return new { success = true, signature, format };
         }
         catch (Exception ex)
@@ -543,16 +546,16 @@ public class CryptoTools
     {
         try
         {
-            _logger.LogInformation("🔒 开始 SHA256 哈希，内容长度: {ContentLen} 字符，格式: {Format}", 
+            _logger.LogInformation("🔒 开始 SHA256 哈希，内容长度: {ContentLen} 字符，格式: {Format}",
                 content.Length, format);
-            
+
             var hash = SHA256.HashData(Encoding.UTF8.GetBytes(content));
             var result = format == "base64"
                 ? Convert.ToBase64String(hash)
                 : Convert.ToHexString(hash).ToLowerInvariant();
 
             _logger.LogInformation("✅ SHA256 哈希完成，哈希值: {Hash}", result.Substring(0, Math.Min(20, result.Length)) + "...");
-            
+
             return new { success = true, hash = result, format };
         }
         catch (Exception ex)
@@ -570,14 +573,14 @@ public class CryptoTools
         try
         {
             _logger.LogInformation("⚠️ 开始 MD5 哈希（不推荐用于安全场景），内容长度: {ContentLen} 字符", content.Length);
-            
+
             var hash = MD5.HashData(Encoding.UTF8.GetBytes(content));
             var result = format == "base64"
                 ? Convert.ToBase64String(hash)
                 : Convert.ToHexString(hash).ToLowerInvariant();
 
             _logger.LogInformation("✅ MD5 哈希完成，哈希值: {Hash}", result);
-            
+
             return new { success = true, hash = result, format };
         }
         catch (Exception ex)
@@ -595,15 +598,15 @@ public class CryptoTools
         try
         {
             _logger.LogInformation("🔑 开始生成随机密钥，长度: {Length} bytes, 格式: {Format}", length, format);
-            
+
             var bytes = RandomNumberGenerator.GetBytes(length);
             var keyValue = format == "hex"
                 ? Convert.ToHexString(bytes).ToLowerInvariant()
                 : Convert.ToBase64String(bytes);
 
-            _logger.LogInformation("✅ 随机密钥生成完成，密钥长度: {Length} bytes, 输出长度: {OutputLen} chars", 
+            _logger.LogInformation("✅ 随机密钥生成完成，密钥长度: {Length} bytes, 输出长度: {OutputLen} chars",
                 length, keyValue.Length);
-            
+
             return new { success = true, key = keyValue, length, format };
         }
         catch (Exception ex)
@@ -624,16 +627,16 @@ public class CryptoTools
         try
         {
             var ts = timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            _logger.LogInformation("📝 开始生成 API 签名 - 方法: {Method}, 路径: {Path}, 时间戳: {Timestamp}", 
+            _logger.LogInformation("📝 开始生成 API 签名 - 方法: {Method}, 路径: {Path}, 时间戳: {Timestamp}",
                 method, path, ts);
-            
+
             var message = $"{method.ToUpperInvariant()}\n{path}\n{ts}\n{body ?? ""}";
             var keyBytes = CryptoHelpers.TryParseBase64(secretKey) ?? Encoding.UTF8.GetBytes(secretKey);
             var hash = HMACSHA256.HashData(keyBytes, Encoding.UTF8.GetBytes(message));
 
             var signature = Convert.ToBase64String(hash);
             _logger.LogInformation("✅ API 签名生成完成，签名: {Sig}", signature.Substring(0, Math.Min(20, signature.Length)) + "...");
-            
+
             return new { success = true, timestamp = ts, signature };
         }
         catch (Exception ex)
