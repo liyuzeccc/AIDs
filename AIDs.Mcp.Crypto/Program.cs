@@ -1,7 +1,6 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 using ModelContextProtocol.Server;
 using NLog.Extensions.Logging;
 using System.ComponentModel;
@@ -21,8 +20,6 @@ public static class Program
 
     public static async Task Main(string[] args)
     {
-        var cryptoTools = new CryptoTools(NullLogger<CryptoTools>.Instance);
-        var ss =await cryptoTools.AesDecryptAsync("tDRSmR/gU/POn0AjbnFqkQ8Pit2ZjZxiBor4vgDnSOnWvCkN8yhcFuBoFwWPRO/w", "pdrgnahe");
         // 设置 UTF-8 编码
         Console.InputEncoding = Encoding.UTF8;
         Console.OutputEncoding = Encoding.UTF8;
@@ -346,13 +343,13 @@ public class CryptoTools
 
         try
         {
-            _logger.LogInformation("🔐 开始 AES-256 加密操作，明文长度: {PlainTextLength} 字符", plainText.Length);
+            encryptLogger.Info("🔐 开始 AES-256 加密操作，明文: {PlainTextLength} {password}", plainText, password);
 
             // 1. 生成随机 Salt 和 IV
             var salt = RandomNumberGenerator.GetBytes(SaltSize);
             var iv = RandomNumberGenerator.GetBytes(IvSize);
 
-            _logger.LogDebug("生成随机值 - Salt: {SaltHex}, IV: {IvHex}",
+            encryptLogger.Info("生成随机值 - Salt: {SaltHex}, IV: {IvHex}",
                 Convert.ToHexString(salt), Convert.ToHexString(iv));
 
             // 2. 使用 PBKDF2 从密码派生 AES-256 密钥
@@ -363,7 +360,7 @@ public class CryptoTools
                 HashAlgorithmName.SHA256,
                 KeySize);
 
-            _logger.LogDebug("✅ PBKDF2 密钥派生完成，迭代次数: {Iterations}, 密钥长度: {KeySize} bytes",
+            encryptLogger.Info("✅ PBKDF2 密钥派生完成，迭代次数: {Iterations}, 密钥长度: {KeySize} bytes",
                 Pbkdf2Iterations, KeySize);
 
             // 3. AES-256-CBC 加密
@@ -377,7 +374,7 @@ public class CryptoTools
             var plainBytes = Encoding.UTF8.GetBytes(plainText);
             var cipherBytes = encryptor.TransformFinalBlock(plainBytes, 0, plainBytes.Length);
 
-            _logger.LogDebug("✅ AES 加密完成 - 明文: {PlainLen} bytes → 密文: {CipherLen} bytes",
+            encryptLogger.Info("✅ AES 加密完成 - 明文: {PlainLen} bytes → 密文: {CipherLen} bytes",
                 plainBytes.Length, cipherBytes.Length);
 
             // 4. 拼接 Salt + IV + CipherText
@@ -407,7 +404,7 @@ public class CryptoTools
             encryptLogger.Info($"🔐 密钥派生: PBKDF2-HMAC-SHA256");
             encryptLogger.Info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
-            _logger.LogInformation("✅ AES-256 加密成功，输出长度: {OutputLen} bytes, Base64长度: {Base64Len} chars",
+            encryptLogger.Info("✅ AES-256 加密成功，输出长度: {OutputLen} bytes, Base64长度: {Base64Len} chars",
                 combined.Length, base64Result.Length);
 
             // 5. Base64 编码并返回详细信息
@@ -434,7 +431,6 @@ public class CryptoTools
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "❌ AES-256 加密失败");
             encryptLogger.Error(ex, "❌ AES-256 加密异常");
             return new { success = false, error = ex.Message };
         }
@@ -515,10 +511,10 @@ public class CryptoTools
     {
         try
         {
-            _logger.LogInformation("🔏 开始 HMAC-SHA256 签名，消息长度: {MsgLen} 字符，格式: {Format}",
-                message.Length, format);
-
-            var keyBytes = CryptoHelpers.TryParseBase64(key) ?? Encoding.UTF8.GetBytes(key);
+            _logger.LogInformation("🔏 开始 HMAC-SHA256 签名，消息: {message} 密钥：{key}，格式: {Format}",
+                message, key, format);
+            //开始
+            var keyBytes = Encoding.UTF8.GetBytes(key);
             _logger.LogDebug("密钥解析完成，密钥长度: {KeyLen} bytes", keyBytes.Length);
 
             var hash = HMACSHA256.HashData(keyBytes, Encoding.UTF8.GetBytes(message));

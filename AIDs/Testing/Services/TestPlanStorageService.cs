@@ -47,45 +47,35 @@ public sealed class TestPlanStorageService
 
     public (string cmdPath, string shPath) GenerateRunnerScripts(string planFilePath)
     {
-        Directory.CreateDirectory(_storageDirectory);
-
-        var planName = Path.GetFileNameWithoutExtension(planFilePath);
-        var planFullPath = Path.GetFullPath(planFilePath);
-
-        // 解决方案根目录（AppContext.BaseDirectory 通常在 bin/Debug/net10.0 下）
-        var solutionRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
-        var projectPath = Path.Combine(solutionRoot, "AIDs", "AIDs.csproj");
-
-        // Windows .cmd
-        var cmdPath = Path.Combine(_storageDirectory, planName + ".cmd");
-        var cmdContent = @$"@echo off
-cd /d ""{solutionRoot}""
-dotnet run --project ""{projectPath}"" -- run-plan ""{planFullPath}""
-
-";
-        File.WriteAllText(cmdPath, cmdContent);
-
-        // Unix .sh
-        var shPath = Path.Combine(_storageDirectory, planName + ".sh");
-        var escapedSolutionRoot = solutionRoot.Replace("\\", "/");
-        var escapedProjectPath = projectPath.Replace("\\", "/");
-        var escapedPlanPath = planFullPath.Replace("\\", "/");
-        var shContent = @$"#!/bin/bash
-cd ""{escapedSolutionRoot}""
-dotnet run --project ""{escapedProjectPath}"" -- run-plan ""{escapedPlanPath}""
-";
-        File.WriteAllText(shPath, shContent);
-
-        return (cmdPath, shPath);
+        return (string.Empty, string.Empty);
     }
 
     private string ResolvePlanPath(string nameOrPath)
     {
-        if (File.Exists(nameOrPath))
+        // 1. 如果是绝对路径且存在，直接返回
+        if (Path.IsPathRooted(nameOrPath) && File.Exists(nameOrPath))
         {
             return Path.GetFullPath(nameOrPath);
         }
 
+        // 2. 尝试作为相对路径（相对于当前工作目录）
+        var relativePath = Path.Combine(Directory.GetCurrentDirectory(), nameOrPath);
+        if (File.Exists(relativePath))
+        {
+            return Path.GetFullPath(relativePath);
+        }
+
+        // 3. 如果相对路径不带扩展名，尝试添加 .json
+        if (!nameOrPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            var relativeWithJson = relativePath + ".json";
+            if (File.Exists(relativeWithJson))
+            {
+                return Path.GetFullPath(relativeWithJson);
+            }
+        }
+
+        // 4. 作为计划名称，在存储目录中查找
         var withJson = nameOrPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
             ? nameOrPath
             : nameOrPath + ".json";

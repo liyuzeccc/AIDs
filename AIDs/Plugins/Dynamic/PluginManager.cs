@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AIDs.Mcp;
+using AIDs.Plugins;
 using AIDs.Testing.Plugins;
 using AIDs.Testing.Services;
 using Microsoft.Extensions.Configuration;
@@ -10,18 +11,24 @@ using MongoDB.Driver;
 namespace AIDs.Plugins.Dynamic;
 
 /// <summary>
-/// 动态插件管理器 - 负责加载、管理和卸载插件
+/// 动态插件管理器 - 负责加载、管理和卸载插件，同时实现 MCP 客户端解析
 /// </summary>
-public sealed class PluginManager : IAsyncDisposable
+public sealed class PluginManager : IAsyncDisposable, IMcpClientResolver
 {
     private readonly Kernel _kernel;
     private readonly AgentConfig _config;
     private readonly List<IAsyncDisposable> _disposables = [];
     private readonly Dictionary<string, object> _loadedPlugins = [];
+    private readonly Dictionary<string, IMcpClient> _mcpClients = [];
     
     private static readonly Regex EnvVarPattern = new(@"\$\{([^}]+)\}", RegexOptions.Compiled);
     
     public AgentConfig Config => _config;
+    
+    /// <summary>
+    /// Skill 管理器（动态加载后可用）
+    /// </summary>
+    public SkillManager? SkillManager { get; private set; }
     
     /// <summary>
     /// 已加载的插件名称
@@ -33,6 +40,34 @@ public sealed class PluginManager : IAsyncDisposable
         _kernel = kernel;
         _config = config;
     }
+
+    #region IMcpClientResolver 实现
+
+    /// <summary>
+    /// 根据服务名称获取 MCP 客户端
+    /// </summary>
+    public IMcpClient? GetMcpClient(string serviceName)
+    {
+        return _mcpClients.TryGetValue(serviceName, out var client) ? client : null;
+    }
+
+    /// <summary>
+    /// 获取所有已注册的 MCP 服务名称
+    /// </summary>
+    public IReadOnlyCollection<string> GetRegisteredServiceNames()
+    {
+        return _mcpClients.Keys.ToList();
+    }
+
+    /// <summary>
+    /// 检查指定的 MCP 服务是否存在
+    /// </summary>
+    public bool HasService(string serviceName)
+    {
+        return _mcpClients.ContainsKey(serviceName);
+    }
+
+    #endregion
 
     /// <summary>
     /// 从配置文件创建插件管理器
@@ -60,7 +95,7 @@ public sealed class PluginManager : IAsyncDisposable
     /// </summary>
     private async Task InitializeAsync()
     {
-        // 1. 加载内置插件
+        // 1. 加载内置插件（不包含需要 MCP 解析器的插件）
         LoadBuiltInPlugins();
 
         // 2. 加载 MCP 服务
@@ -68,6 +103,39 @@ public sealed class PluginManager : IAsyncDisposable
 
         // 3. 加载自定义工具
         LoadCustomTools();
+        
+        // 4. 加载需要 MCP 解析器的插件（在 MCP 服务加载后）
+        LoadMcpDependentPlugins();
+        
+        // 5. 加载动态 Skill 插件
+        await LoadSkillPluginAsync();
+    }
+    
+    /// <summary>
+    /// 加载 Skill 插件（支持渐进式按需加载）
+    /// </summary>
+    private async Task LoadSkillPluginAsync()
+    {
+        if (!_config.BuiltInPlugins.Skill) return;
+        
+        try
+        {
+            var skillManager = new SkillManager(_config.BuiltInPlugins.SkillsPath);
+            await skillManager.ScanSkillsAsync();
+            
+            // 保存引用以便外部访问
+            SkillManager = skillManager;
+            
+            var plugin = new SkillPlugin(skillManager);
+            _kernel.Plugins.AddFromObject(plugin, "Skill");
+            _loadedPlugins["Skill"] = plugin;
+            
+            Console.WriteLine("[插件] ? Skill 已加载（动态渐进式加载）");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[插件] ? Skill 加载失败: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -85,13 +153,7 @@ public sealed class PluginManager : IAsyncDisposable
             Console.WriteLine("[插件] ? ApiDocument 已加载");
         }
 
-        if (plugins.TestPlanner)
-        {
-            var plugin = new TestPlannerPlugin(_kernel);
-            _kernel.Plugins.AddFromObject(plugin, "TestPlanner");
-            _loadedPlugins["TestPlanner"] = plugin;
-            Console.WriteLine("[插件] ? TestPlanner 已加载");
-        }
+        // TestPlanner 移到 LoadMcpDependentPlugins 中，以便能访问 MCP 服务列表
 
         if (plugins.PlanPersistence)
         {
@@ -108,6 +170,31 @@ public sealed class PluginManager : IAsyncDisposable
             _kernel.Plugins.AddFromObject(plugin, "Crypto");
             _loadedPlugins["Crypto"] = plugin;
             Console.WriteLine("[插件] ? Crypto 已加载");
+        }
+
+        // Skill 插件在 InitializeAsync 中异步加载
+    }
+
+    /// <summary>
+    /// 加载依赖 MCP 解析器的插件（在 MCP 服务加载后调用）
+    /// </summary>
+    private void LoadMcpDependentPlugins()
+    {
+        var plugins = _config.BuiltInPlugins;
+
+        if (plugins.TestPlanner)
+        {
+            // 传入 this 作为 IMcpClientResolver
+            var plugin = new TestPlannerPlugin(_kernel, this);
+            _kernel.Plugins.AddFromObject(plugin, "TestPlanner");
+            _loadedPlugins["TestPlanner"] = plugin;
+            Console.WriteLine("[插件] ? TestPlanner 已加载（支持 MCP 步骤）");
+            
+            // 加载优化版测试计划生成插件
+            var optimizedPlugin = new OptimizedTestPlannerPlugin(_kernel, this);
+            _kernel.Plugins.AddFromObject(optimizedPlugin, "OptimizedPlanner");
+            _loadedPlugins["OptimizedPlanner"] = optimizedPlugin;
+            Console.WriteLine("[插件] ? OptimizedPlanner 已加载（v3 流程）");
         }
     }
 
@@ -130,6 +217,9 @@ public sealed class PluginManager : IAsyncDisposable
 
                 if (client != null)
                 {
+                    // 注册到 MCP 客户端映射
+                    _mcpClients[serviceConfig.Name] = client;
+                    
                     var plugin = new McpPlugin(client);
                     _kernel.Plugins.AddFromObject(plugin, serviceConfig.Name);
                     _loadedPlugins[serviceConfig.Name] = plugin;
@@ -148,7 +238,7 @@ public sealed class PluginManager : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[MCP] ?? {serviceConfig.Name} 加载失败: {ex.Message}");
+                Console.WriteLine($"[MCP] ? {serviceConfig.Name} 加载失败: {ex.Message}");
             }
         }
     }
@@ -312,6 +402,9 @@ public sealed class PluginManager : IAsyncDisposable
 
             if (client != null)
             {
+                // 注册到 MCP 客户端映射
+                _mcpClients[config.Name] = client;
+                
                 var plugin = new McpPlugin(client);
                 _kernel.Plugins.AddFromObject(plugin, config.Name);
                 _loadedPlugins[config.Name] = plugin;
@@ -345,6 +438,7 @@ public sealed class PluginManager : IAsyncDisposable
 
         _kernel.Plugins.Remove(_kernel.Plugins[name]);
         _loadedPlugins.Remove(name);
+        _mcpClients.Remove(name); // 同时移除 MCP 客户端映射
         
         Console.WriteLine($"[插件] ??? {name} 已移除");
         return true;
@@ -449,6 +543,7 @@ public sealed class PluginManager : IAsyncDisposable
         }
         _disposables.Clear();
         _loadedPlugins.Clear();
+        _mcpClients.Clear();
     }
 }
 

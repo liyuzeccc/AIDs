@@ -93,6 +93,14 @@ public sealed class TestStep
     public string? Name { get; set; }
     [JsonPropertyName("description")]
     public string Description { get; set; } = string.Empty;
+    
+    /// <summary>
+    /// 步骤类型: "http" (默认) 或 "mcp"
+    /// </summary>
+    [JsonPropertyName("stepType")]
+    public string StepType { get; set; } = "http";
+    
+    // ==================== HTTP 相关字段 ====================
     [JsonPropertyName("method")]
     public string Method { get; set; } = "GET";
     [JsonPropertyName("url")]
@@ -102,6 +110,27 @@ public sealed class TestStep
     // 支持对象/数组/字符串的请求体
     [JsonPropertyName("requestBody")]
     public JsonElement? RequestBody { get; set; }
+    
+    // ==================== MCP 相关字段 ====================
+    /// <summary>
+    /// MCP 服务名称（在 PluginManager 中注册的名称）
+    /// </summary>
+    [JsonPropertyName("mcpServiceName")]
+    public string? McpServiceName { get; set; }
+    
+    /// <summary>
+    /// MCP 工具名称
+    /// </summary>
+    [JsonPropertyName("mcpToolName")]
+    public string? McpToolName { get; set; }
+    
+    /// <summary>
+    /// MCP 工具参数（JSON 对象）
+    /// </summary>
+    [JsonPropertyName("mcpToolArguments")]
+    public JsonElement? McpToolArguments { get; set; }
+    
+    // ==================== 通用字段 ====================
     [JsonPropertyName("assertion")]
     public TestStepAssertion? Assertion { get; set; }
     [JsonPropertyName("variableExtractions")]
@@ -112,6 +141,12 @@ public sealed class TestStep
     public RequestDefinition? Request { get; set; }
     [JsonPropertyName("expected")]
     public ExpectedDefinition? Expected { get; set; }
+    
+    /// <summary>
+    /// 判断是否为 MCP 步骤
+    /// </summary>
+    [JsonIgnore]
+    public bool IsMcpStep => string.Equals(StepType, "mcp", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -184,14 +219,44 @@ public sealed class TestStepResult
     public int StepNumber { get; set; }
     [JsonPropertyName("description")]
     public string Description { get; set; } = string.Empty;
+    
+    /// <summary>
+    /// 步骤类型: "http" 或 "mcp"
+    /// </summary>
+    [JsonPropertyName("stepType")]
+    public string StepType { get; set; } = "http";
+    
     [JsonPropertyName("status")]
     public TestStepStatus Status { get; set; }
+    
+    // ==================== HTTP 结果字段 ====================
     [JsonPropertyName("responseBody")]
     public string? ResponseBody { get; set; }
     [JsonPropertyName("statusCode")]
     public int? StatusCode { get; set; }
     [JsonPropertyName("responseHeaders")]
     public Dictionary<string, string>? ResponseHeaders { get; set; }
+    
+    // ==================== MCP 结果字段 ====================
+    /// <summary>
+    /// MCP 服务名称
+    /// </summary>
+    [JsonPropertyName("mcpServiceName")]
+    public string? McpServiceName { get; set; }
+    
+    /// <summary>
+    /// MCP 工具名称
+    /// </summary>
+    [JsonPropertyName("mcpToolName")]
+    public string? McpToolName { get; set; }
+    
+    /// <summary>
+    /// MCP 工具返回结果
+    /// </summary>
+    [JsonPropertyName("mcpResult")]
+    public string? McpResult { get; set; }
+    
+    // ==================== 通用字段 ====================
     [JsonPropertyName("extractedVariables")]
     public Dictionary<string, string>? ExtractedVariables { get; set; }
     [JsonPropertyName("executionTime")]

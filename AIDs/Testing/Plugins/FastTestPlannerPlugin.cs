@@ -88,6 +88,28 @@ API：{simplifiedApiDoc}
                     {
                         result += $"{method.GetString()} {path.GetString()}\n";
                     }
+
+                    if (ep.TryGetProperty("parameters", out var parameters) && parameters.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var param in parameters.EnumerateArray())
+                        {
+                            if (param.ValueKind != JsonValueKind.Object) continue;
+                            var name = param.TryGetProperty("name", out var pn) ? pn.GetString() : "";
+                            var location = param.TryGetProperty("in", out var pi) ? pi.GetString() : "query";
+                            var type = param.TryGetProperty("type", out var pt) ? pt.GetString() : "string";
+                            if (!string.IsNullOrWhiteSpace(name))
+                            {
+                                result += $"  参数: {name} ({location}, {type})\n";
+                            }
+                        }
+                    }
+
+                    if (ep.TryGetProperty("requestBodySchema", out var reqBodySchema) &&
+                        reqBodySchema.TryGetProperty("_example", out var example))
+                    {
+                        var exampleJson = JsonSerializer.Serialize(example, new JsonSerializerOptions { WriteIndented = true });
+                        result += $"  请求体示例:\n{exampleJson}\n";
+                    }
                 }
             }
             

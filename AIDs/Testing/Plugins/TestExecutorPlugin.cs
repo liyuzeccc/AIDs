@@ -24,6 +24,15 @@ public sealed class TestExecutorPlugin
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
+    public TestExecutorPlugin()
+    {
+    }
+
+    public TestExecutorPlugin(object? pluginManager, object? kernel, object? configuration)
+    {
+        // 保持兼容性，接受但忽略这些参数
+    }
+
     [KernelFunction, Description("执行完整测试计划（必须先确认）")]
     public async Task<string> ExecuteTestPlan(
         [Description("测试计划 JSON")] string testPlanJson)
@@ -261,6 +270,52 @@ public sealed class TestExecutorPlugin
                         }
                     }
                 }
+                
+                // 支持 ExpectedFields 字段验证（如 isSucceeded: true）
+                if (result.Status == TestStepStatus.Passed && effectiveAssertion.ExpectedFields is { Count: > 0 })
+                {
+                    if (!string.IsNullOrEmpty(result.ResponseBody))
+                    {
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(result.ResponseBody);
+                            var root = doc.RootElement;
+                            
+                            foreach (var expectedField in effectiveAssertion.ExpectedFields)
+                            {
+                                var actualValue = ExtractJsonPath(root, expectedField.Key);
+                                var expectedValue = expectedField.Value?.ToString();
+                                
+                                if (actualValue == null)
+                                {
+                                    result.Status = TestStepStatus.Failed;
+                                    result.ErrorMessage = $"业务字段验证失败: 字段 '{expectedField.Key}' 不存在";
+                                    break;
+                                }
+                                
+                                // 比较值（支持布尔、数字、字符串）
+                                var actualNormalized = actualValue.Trim().ToLower();
+                                var expectedNormalized = expectedValue?.Trim().ToLower() ?? "";
+                                
+                                if (actualNormalized != expectedNormalized)
+                                {
+                                    result.Status = TestStepStatus.Failed;
+                                    result.ErrorMessage = $"业务字段验证失败: '{expectedField.Key}' 期望 {expectedValue}, 实际 {actualValue}";
+                                    break;
+                                }
+                                
+                                if (_debug)
+                                {
+                                    Console.WriteLine($"[调试] ? 字段验证通过: {expectedField.Key} = {actualValue}");
+                                }
+                            }
+                        }
+                        catch (JsonException ex)
+                        {
+                            if (_debug) Console.WriteLine($"[调试] ?? ExpectedFields 验证时 JSON 解析失败: {ex.Message}");
+                        }
+                    }
+                }
             }
             else
             {
@@ -272,21 +327,97 @@ public sealed class TestExecutorPlugin
                 result.ExtractedVariables = new Dictionary<string, string>();
                 try
                 {
+                    if (_debug)
+                    {
+                        Console.WriteLine($"\n[调试] ════════════════════════════════════════");
+                        Console.WriteLine($"[调试] 开始提取变量");
+                        Console.WriteLine($"[调试] 响应体长度: {result.ResponseBody.Length} 字符");
+                    }
+
                     var responseJson = JsonDocument.Parse(result.ResponseBody);
 
                     foreach (var extraction in step.VariableExtractions)
                     {
+                        if (_debug)
+                        {
+                            Console.WriteLine($"\n[调试] 变量提取配置:");
+                            Console.WriteLine($"[调试]   variableName: {extraction.VariableName}");
+                            Console.WriteLine($"[调试]   jsonPath: {extraction.JsonPath}");
+                        }
+
                         var value = ExtractJsonPath(responseJson.RootElement, extraction.JsonPath);
                         if (value != null)
                         {
                             _variableContext[extraction.VariableName] = value;
                             result.ExtractedVariables[extraction.VariableName] = value;
+                            if (_debug)
+                            {
+                                var displayValue = SafeSubstring(value, 100);
+                                Console.WriteLine($"[调试] ? 直接提取成功");
+                                Console.WriteLine($"[调试]   值: {displayValue}");
+                                Console.WriteLine($"[调试]   已保存到上下文");
+                            }
                         }
+                        else
+                        {
+                            if (_debug)
+                            {
+                                Console.WriteLine($"[调试] ? 直接提取失败 (JsonPath 不匹配)");
+                                Console.WriteLine($"[调试]   尝试 AI 启发式恢复...");
+                            }
+                            // 提取失败，尝试通过 AI 协助找到正确的路径
+                            var recovery = await TryRecoverVariableExtractionWithModelAsync(
+                                result.ResponseBody, 
+                                responseJson.RootElement, 
+                                extraction.VariableName,
+                                extraction.JsonPath  // 传入原始 JsonPath 作为上下文
+                            );
+                            if (recovery.Recovered && recovery.Value != null)
+                            {
+                                _variableContext[extraction.VariableName] = recovery.Value;
+                                result.ExtractedVariables[extraction.VariableName] = recovery.Value;
+                                if (_debug)
+                                {
+                                    var displayValue = SafeSubstring(recovery.Value, 100);
+                                    Console.WriteLine($"[调试] ? AI 恢复成功");
+                                    Console.WriteLine($"[调试]   值: {displayValue}");
+                                    Console.WriteLine($"[调试]   已保存到上下文");
+                                }
+                            }
+                            else
+                            {
+                                if (_debug)
+                                {
+                                    Console.WriteLine($"[调试] ? 无法提取变量");
+                                    Console.WriteLine($"[调试]   原因: JsonPath '{extraction.JsonPath}' 未找到且 AI 无法恢复");
+                                    Console.WriteLine($"[调试]   ?? 建议:");
+                                    Console.WriteLine($"[调试]      1. 检查 JsonPath 是否正确");
+                                    Console.WriteLine($"[调试]      2. 检查响应 JSON 结构是否与期望一致");
+                                    Console.WriteLine($"[调试]      3. 启用 DEBUG_MODE 查看响应内容");
+                                }
+                            }
+                        }
+                    }
+                    
+                    if (_debug)
+                    {
+                        Console.WriteLine($"\n[调试] 变量提取完成");
+                        Console.WriteLine($"[调试] 当前上下文变量数: {_variableContext.Count}");
+                        foreach (var kv in _variableContext)
+                        {
+                            var displayValue = SafeSubstring(kv.Value, 50);
+                            Console.WriteLine($"[调试]   ? {kv.Key} = {displayValue}");
+                        }
+                        Console.WriteLine($"[调试] ════════════════════════════════════════\n");
                     }
                 }
                 catch (Exception ex)
                 {
-                    if (_debug) Console.WriteLine($"[调试] 变量提取失败: {ex.Message}");
+                    if (_debug)
+                    {
+                        Console.WriteLine($"[调试] ? 变量提取异常: {ex.Message}");
+                        Console.WriteLine($"[调试] 堆栈跟踪: {ex.StackTrace}");
+                    }
                 }
             }
         }
@@ -307,11 +438,122 @@ public sealed class TestExecutorPlugin
     private string ReplaceVariablesSafe(string? template)
     {
         if (string.IsNullOrEmpty(template)) return template ?? string.Empty;
-        return Regex.Replace(template, @"\{\{(\w+)\}\}", match =>
+
+        var result = template;
+        var replacementCount = 0;
+
+        if (_debug)
+        {
+            Console.WriteLine($"\n[调试] ════════════════════════════════════════");
+            Console.WriteLine($"[调试] ReplaceVariablesSafe 被调用");
+            Console.WriteLine($"[调试] 输入模板: {SafeSubstring(template, 200)}");
+            
+            if (_variableContext.Count == 0)
+            {
+                Console.WriteLine($"[调试] ??  当前变量上下文为空！无法进行任何替换");
+            }
+            else
+            {
+                Console.WriteLine($"[调试] 当前变量上下文 ({_variableContext.Count} 个):");
+                foreach (var kv in _variableContext)
+                {
+                    var displayValue = SafeSubstring(kv.Value, 50);
+                    Console.WriteLine($"[调试]   ? {kv.Key} = {displayValue}");
+                }
+            }
+        }
+
+        // 支持 <<variableName>> 格式（新格式，与 prompt 一致）
+        result = Regex.Replace(result, @"<<(\w+)>>", match =>
         {
             var varName = match.Groups[1].Value;
-            return _variableContext.TryGetValue(varName, out var value) ? value : match.Value;
+            if (_variableContext.TryGetValue(varName, out var value))
+            {
+                replacementCount++;
+                if (_debug) Console.WriteLine($"[调试] ? 替换变量: <<{varName}>>");
+                return value;
+            }
+            if (_debug)
+            {
+                Console.WriteLine($"[调试] ? 未找到变量: <<{varName}>>");
+                Console.WriteLine($"[调试]   可用变量: {string.Join(", ", _variableContext.Keys)}");
+            }
+            return match.Value;
         });
+
+        // 支持 $variableName$ 格式（OptimizedPlanner 使用的格式）
+        result = Regex.Replace(result, @"\$(\w+)\$", match =>
+        {
+            var varName = match.Groups[1].Value;
+            if (_variableContext.TryGetValue(varName, out var value))
+            {
+                replacementCount++;
+                if (_debug) Console.WriteLine($"[调试] ? 替换变量: ${varName}$");
+                return value;
+            }
+            if (_debug)
+            {
+                Console.WriteLine($"[调试] ? 未找到变量: ${varName}$");
+                Console.WriteLine($"[调试]   可用变量: {string.Join(", ", _variableContext.Keys)}");
+            }
+            return match.Value;
+        });
+
+        // 支持 {{variableName}} 格式（旧格式，保持兼容）
+        result = Regex.Replace(result, @"\{\{(\w+)\}\}", match =>
+        {
+            var varName = match.Groups[1].Value;
+            if (_variableContext.TryGetValue(varName, out var value))
+            {
+                replacementCount++;
+                if (_debug) Console.WriteLine($"[调试] ? 替换变量: {{{{{varName}}}}}");
+                return value;
+            }
+            if (_debug)
+            {
+                Console.WriteLine($"[调试] ? 未找到变量: {{{{{varName}}}}}");
+                Console.WriteLine($"[调试]   可用变量: {string.Join(", ", _variableContext.Keys)}");
+                Console.WriteLine($"[调试]   ?? 提示: 确保变量在使用前已被提取（区分大小写）");
+            }
+            return match.Value;
+        });
+
+        if (_debug)
+        {
+            if (replacementCount > 0)
+            {
+                Console.WriteLine($"[调试] ? 替换完成: 共替换 {replacementCount} 个变量");
+                Console.WriteLine($"[调试] 输出结果: {SafeSubstring(result, 200)}");
+            }
+            else if (template.Contains("<<") || template.Contains("{{") || Regex.IsMatch(template, @"\$\w+\$"))
+            {
+                Console.WriteLine($"[调试] ??  模板中包含变量占位符但未进行任何替换");
+            }
+            Console.WriteLine($"[调试] ════════════════════════════════════════\n");
+        }
+
+        return result;
+    }
+
+    private static string SafeSubstring(string input, int maxLength)
+    {
+        if (string.IsNullOrEmpty(input) || input.Length <= maxLength)
+        {
+            return input;
+        }
+
+        var cutIndex = maxLength;
+        while (cutIndex > 0 && char.IsLowSurrogate(input[cutIndex - 1]))
+        {
+            cutIndex--;
+        }
+
+        if (cutIndex == 0)
+        {
+            return input;
+        }
+
+        return input[..cutIndex] + "...";
     }
 
     private string? ExtractJsonPath(JsonElement element, string jsonPath)
@@ -321,18 +563,124 @@ public sealed class TestExecutorPlugin
 
         foreach (var part in parts)
         {
+            // 检查当前元素是否为 null 或不是对象类型
+            if (current.ValueKind == JsonValueKind.Null || current.ValueKind == JsonValueKind.Undefined)
+            {
+                return null; // 路径的父元素为 null 或 undefined
+            }
+            
+            if (current.ValueKind != JsonValueKind.Object && current.ValueKind != JsonValueKind.Array)
+            {
+                return null; // 父元素不是对象或数组类型
+            }
+            
             if (current.TryGetProperty(part, out var next))
             {
                 current = next;
             }
             else
             {
-                return null;
+                return null; // 未找到属性
             }
+        }
+
+        // 处理最终值
+        if (current.ValueKind == JsonValueKind.Null || current.ValueKind == JsonValueKind.Undefined)
+        {
+            return null; // 最终值为 null
         }
 
         return current.ValueKind == JsonValueKind.String ? current.GetString() : current.GetRawText();
     }
+
+    /// <summary>
+    /// 获取当前变量上下文（调试用）
+    /// </summary>
+    [KernelFunction, Description("获取当前变量上下文（调试用）")]
+    public string GetVariableContext()
+    {
+        if (_variableContext.Count == 0)
+        {
+            return "变量上下文为空";
+        }
+
+        var result = new StringBuilder();
+        result.AppendLine("当前变量上下文:");
+        foreach (var kv in _variableContext)
+        {
+            var displayValue = kv.Value.Length > 100 ? kv.Value.Substring(0, 100) + "..." : kv.Value;
+            result.AppendLine($"  {kv.Key} = {displayValue}");
+        }
+        return result.ToString();
+    }
+
+    #region 变量提取恢复辅助
+
+    private sealed class ExtractionRecoveryResult
+    {
+        public bool Recovered { get; init; }
+        public string? Value { get; init; }
+    }
+
+    private async Task<ExtractionRecoveryResult> TryRecoverVariableExtractionWithModelAsync(
+        string responseText, 
+        JsonElement responseRoot, 
+        string variableName,
+        string? originalJsonPath = null)
+    {
+        // 如果没有配置 AI，直接返回失败
+        if (string.IsNullOrWhiteSpace(responseText) || string.IsNullOrWhiteSpace(variableName))
+        {
+            return new ExtractionRecoveryResult { Recovered = false };
+        }
+
+        // 简单启发式方法：尝试常见的字段名变体
+        var candidates = new List<string>
+        {
+            variableName,
+            variableName.ToLower(),
+            variableName.ToUpper(),
+            ToPascalCase(variableName),
+            ToSnakeCase(variableName),
+            ToCamelCase(variableName)
+        };
+
+        try
+        {
+            foreach (var candidate in candidates.Distinct())
+            {
+                var value = ExtractJsonPath(responseRoot, candidate);
+                if (value != null)
+                {
+                    if (_debug) Console.WriteLine($"[调试] AI 启发式恢复: 找到 {candidate}");
+                    return new ExtractionRecoveryResult { Recovered = true, Value = value };
+                }
+            }
+        }
+        catch
+        {
+            // 忽略解析异常
+        }
+
+        return new ExtractionRecoveryResult { Recovered = false };
+    }
+
+    private static string ToPascalCase(string input) 
+        => string.IsNullOrEmpty(input) ? input : char.ToUpper(input[0]) + input.Substring(1);
+
+    private static string ToCamelCase(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return input;
+        return char.ToLower(input[0]) + input.Substring(1);
+    }
+
+    private static string ToSnakeCase(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return input;
+        return Regex.Replace(input, @"([a-z])([A-Z])", "$1_$2").ToLower();
+    }
+
+    #endregion
 
     private void PrintStepResult(TestStepResult result)
     {

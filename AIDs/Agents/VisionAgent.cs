@@ -5,8 +5,8 @@ using Microsoft.SemanticKernel.Connectors.OpenAI;
 namespace AIDs.Agents;
 
 /// <summary>
-/// 视觉理解 Agent - 使用千问多模态模型处理图片识别
-/// 将图片内容转换为文字描述，供主 Agent 处理
+/// 视觉提取 Agent - 使用千问多模态模型进行纯文本提取
+/// 仅负责将图片中的文字、数字、表格等可见内容转换为文本，不进行任何推理或分析
 /// </summary>
 public sealed class VisionAgent
 {
@@ -35,13 +35,13 @@ public sealed class VisionAgent
         
         _settings = new OpenAIPromptExecutionSettings
         {
-            Temperature = 0.3,
+            Temperature = 0.1,  // 降低温度，提高提取准确性
             MaxTokens = 2000
         };
     }
 
     /// <summary>
-    /// 分析图片并返回文字描述
+    /// 从图片中提取纯文本内容，不进行任何推理或分析
     /// </summary>
     public async Task<string> AnalyzeImageAsync(string imagePath, string? prompt = null, CancellationToken cancellationToken = default)
     {
@@ -50,21 +50,22 @@ public sealed class VisionAgent
         var bytes = await File.ReadAllBytesAsync(imagePath, cancellationToken);
         var mimeType = GetMimeType(imagePath);
         
-        var systemPrompt = @"你是一个专业的图像分析助手。请仔细分析用户提供的图片，并提供详细、准确的文字描述。
+        var systemPrompt = @"你是一个专业的 OCR 文本提取工具。你的任务是**仅提取**图片中的可见内容，不做任何推理、分析、解释或总结。
 
-分析要点：
-1. 描述图片的主要内容和场景
-2. 识别图片中的文字、数字、表格等信息
-3. 如果是截图，识别界面元素、按钮、输入框等
-4. 如果是文档/表单，提取关键字段和数据
-5. 如果是 API 文档或代码，提取接口信息、参数等
+提取规则：
+1. **逐字逐句**提取所有可见的文字、数字、符号
+2. 保持原始格式：标题、段落、列表、表格等结构
+3. 如有表格，使用 Markdown 表格格式还原
+4. 如有代码或 JSON，使用代码块格式还原
+5. **禁止**添加任何说明、注释、总结或推理
 
-输出格式：
-- 使用清晰的结构化描述
-- 如有表格数据，使用 Markdown 表格格式
-- 如有代码或 JSON，使用代码块格式";
+输出要求：
+- 只输出提取的文本内容
+- 不要添加 ""这是..."" ""图片显示..."" 等描述性语言
+- 不要解释内容的含义或用途
+- 不要推断缺失的信息";
 
-        var userPrompt = prompt ?? "请详细描述这张图片的内容，提取所有可见的文字和关键信息。";
+        var userPrompt = prompt ?? "提取图片中的所有文本内容，保持原始格式。";
 
         var history = new ChatHistory();
         history.AddSystemMessage(systemPrompt);
@@ -88,39 +89,32 @@ public sealed class VisionAgent
         }
         catch (Exception ex)
         {
-            throw new InvalidOperationException($"图像分析失败: {ex.Message}", ex);
+            throw new InvalidOperationException($"图像文本提取失败: {ex.Message}", ex);
         }
     }
 
     /// <summary>
-    /// 从图片中提取测试需求（专门针对 API 测试场景优化）
+    /// 从图片中提取文本（针对 API 测试场景的结构化提取）
     /// </summary>
     public async Task<string> ExtractTestRequirementAsync(string imagePath, CancellationToken cancellationToken = default)
     {
-        var prompt = @"请分析这张图片，提取与 API 测试相关的信息：
+        var prompt = @"提取图片中的所有文本内容，按原样输出。
 
-1. 如果是 API 文档截图：
-   - 接口路径（URL）
-   - 请求方法（GET/POST/PUT/DELETE等）
-   - 请求参数和请求体
-   - 响应示例
-   
-2. 如果是测试用例截图：
-   - 测试步骤
-   - 测试数据
-   - 预期结果
-   
-3. 如果是错误截图：
-   - 错误信息
-   - 状态码
-   - 可能的原因
+特别注意以下内容（如有）：
+- 接口路径（URL）
+- HTTP 方法（GET/POST/PUT/DELETE 等）
+- 参数名称和值
+- 请求体 JSON
+- 响应体 JSON
+- 表单字段
+- 表格数据
+- 错误信息
 
-4. 如果是表单/界面截图：
-   - 字段名称
-   - 输入类型
-   - 必填项标识
-
-请以结构化的文字输出，便于后续生成测试计划。";
+要求：
+1. 逐字提取，不要遗漏任何文字、数字、符号
+2. 保持原始结构和格式
+3. 不要添加任何解释或说明
+4. 不要推测图片的用途或含义";
 
         return await AnalyzeImageAsync(imagePath, prompt, cancellationToken);
     }

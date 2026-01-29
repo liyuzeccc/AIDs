@@ -88,6 +88,16 @@ public sealed class BuiltInPluginsConfig
     /// 启用计划持久化插件
     /// </summary>
     public bool PlanPersistence { get; set; } = true;
+    
+    /// <summary>
+    /// 启用动态 Skill 加载插件（支持渐进式按需加载 Skills）
+    /// </summary>
+    public bool Skill { get; set; } = true;
+    
+    /// <summary>
+    /// Skill 目录路径（默认: ~/.claude/skills）
+    /// </summary>
+    public string? SkillsPath { get; set; }
 }
 
 /// <summary>

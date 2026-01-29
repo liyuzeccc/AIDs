@@ -1,10 +1,9 @@
-﻿using AIDs.Mcp;
-using AIDs.Plugins;
+﻿using AIDs.Agents;
 using AIDs.Plugins.Dynamic;
 using AIDs.Testing.Models;
 using AIDs.Testing.Plugins;
 using AIDs.Testing.Services;
-using AIDs.Agents;
+using AIDs.Utilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.ChatCompletion;
@@ -12,10 +11,17 @@ using Microsoft.SemanticKernel.Connectors.OpenAI;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
+using static AIDs.Utilities.ProgramUtilities;
+using static AIDs.Utilities.TestPlanNormalizer;
 
 // 设置控制台输出编码为 UTF-8
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+
+// ============================================================
+// 初始化控制台日志记录器
+// ============================================================
+var consoleLogger = new ConsoleLogger(Console.Out);
+Console.SetOut(consoleLogger);
 
 var startTime = Stopwatch.StartNew();
 
@@ -122,10 +128,30 @@ var pluginManager = await PluginManager.CreateAsync(kernel, agentConfig);
 Console.WriteLine();
 
 // ============================================================
-// 加载 API 文档
+// 加载 API 文档（支持 Skill 和 URL 两种方式）
 // ============================================================
 var apiDocPlugin = pluginManager.GetPlugin<ApiDocumentPlugin>("ApiDocument");
-if (apiDocPlugin != null)
+var hasApiSkill = false;
+var apiSkillNames = new List<string>();
+
+// 检查是否有 API 相关的 Skill
+if (pluginManager.SkillManager != null)
+{
+    var skills = pluginManager.SkillManager.GetAllSkills();
+    foreach (var (name, skill) in skills)
+    {
+        var desc = skill.Description.ToLowerInvariant();
+        if (desc.Contains("api") || desc.Contains("接口") || desc.Contains("云电脑") || desc.Contains("管理"))
+        {
+            hasApiSkill = true;
+            apiSkillNames.Add(name);
+            LogInfo("Skill", $"发现 API Skill: {name}");
+        }
+    }
+}
+
+// 如果没有 API Skill，尝试从 URL 加载
+if (!hasApiSkill && apiDocPlugin != null)
 {
     LogInfo("API文档", "尝试加载 API 文档...");
     try
@@ -139,27 +165,21 @@ if (apiDocPlugin != null)
         LogWarn("API文档", $"加载失败: {ex.Message}");
     }
 }
-
-// 获取测试执行器，尝试传递 MCP Client
-IMcpClient? mcpClient = null;
-try
+else if (hasApiSkill)
 {
-    // PluginManager 中没有 GetMcpClient 方法
-    // 使用 GetPlugin 方法获取已加载的 MCP 服务（如果存在）
-    var mcpPlugin = pluginManager.GetPlugin<McpPlugin>("CryptoService");
-    if (mcpPlugin != null)
-    {
-        // 如果需要从 McpPlugin 中提取 client，可以在这里进行
-        // 当前 TestExecutorPlugin 不需要 MCP client 参数
-    }
-}
-catch (Exception ex)
-{
-    LogWarn("MCP", $"无法获取 MCP 客户端: {ex.Message}");
+    LogSuccess("API文档", $"将通过 Skill 按需加载 ({string.Join(", ", apiSkillNames)})");
 }
 
-var testExecutorPlugin = new TestExecutorPlugin();
+// 创建测试执行器，注入 MCP 客户端解析器和配置
+var testExecutorPlugin = new TestExecutorPlugin(pluginManager, kernel, configuration);
 var planStorageService = new TestPlanStorageService(AppContext.BaseDirectory);
+
+// 显示已加载的 MCP 服务
+var mcpServices = pluginManager.GetRegisteredServiceNames();
+if (mcpServices.Count > 0)
+{
+    LogInfo("MCP", $"可用 MCP 服务: {string.Join(", ", mcpServices)}");
+}
 
 // ============================================================
 // 显示启动摘要
@@ -200,20 +220,146 @@ var history = new ChatHistory();
 
 var isApiDocPreloaded = apiDocPlugin?.CurrentDocument != null;
 
-var systemMessage = isApiDocPreloaded
-    ? @"
-API测试专家。文档已加载。
+// 根据API文档加载方式选择不同的system message
+string systemMessage;
+if (isApiDocPreloaded)
+{
+    systemMessage = @"
+你是 API 测试专家。API 文档已加载。
 
-收到需求后按序执行：
-1. GetCurrentDocument()
-2. GenerateClarificationQuestions(需求,文档)；若无问题，直接生成计划
-3. TestPlanner.GenerateTestPlan(需求,文档,回答)
-4. **仅展示生成的测试计划内容，等待用户确认是否保存**
+**核心规则 - 必须遵守**：
+收到测试需求后，**立即**按以下步骤执行，禁止做其他分析！
 
-禁止：自动保存测试计划；自动执行测试；调用 SaveTestPlanAsync/ExecuteTestPlan/ConfirmTestPlan。
-输出中仅提供测试计划详细内容和说明。用户确认后会通过 save-plan 命令手动保存。
-"
-    : "API测试专家。先用LoadApiDocumentFromUrl加载文档。";
+═══════════════════════════════════════════════════════════════
+步骤1（必须立即执行）：
+═══════════════════════════════════════════════════════════════
+1. 调用 ApiDocument.GetCurrentDocument() 获取 API 文档 JSON
+2. 立即调用 OptimizedPlanner.GenerateTestPlanOutline(用户需求, API文档JSON)
+3. **直接展示返回的表格内容**（这是可读格式，不是JSON）
+4. 等待用户输入「确认」或修改意见
+
+═══════════════════════════════════════════════════════════════
+步骤2（用户输入「确认」后执行）：
+═══════════════════════════════════════════════════════════════
+1. 调用 ApiDocument.GetCurrentDocument() 获取 API 文档 JSON
+2. 调用 OptimizedPlanner.GenerateTestPlanFromOutline(API文档JSON)
+3. **只展示返回的测试计划 JSON**（这是用户需要的唯一 JSON）
+4. 提示用户可以使用 save-plan 命令保存
+
+═══════════════════════════════════════════════════════════════
+禁止行为（违反将导致流程错误）：
+═══════════════════════════════════════════════════════════════
+❌ 禁止调用 GetEndpointsSummary、GetApiEndpoints 等分析函数
+❌ 禁止自己分析端点或手动查找接口
+❌ 禁止跳过大纲确认直接生成完整计划
+❌ 禁止使用 TestPlanner 插件（请使用 OptimizedPlanner）
+❌ 禁止在收到需求后询问更多问题（直接生成大纲）
+❌ 禁止展示中间过程的 JSON（如 outline JSON、testData JSON）
+❌ 禁止自动保存或执行测试计划
+
+═══════════════════════════════════════════════════════════════
+输出规则：
+═══════════════════════════════════════════════════════════════
+✅ 步骤1 返回的是**表格格式**，直接展示给用户
+✅ 步骤2 返回的是**测试计划 JSON**，这是用户需要的唯一 JSON
+✅ 不要添加额外的 JSON 解释或转换
+
+═══════════════════════════════════════════════════════════════
+正确交互示例：
+═══════════════════════════════════════════════════════════════
+用户: 测试登录后查询用户列表
+AI: [调用 GetCurrentDocument → GenerateTestPlanOutline]
+    
+    📋 测试计划大纲
+    ┌────┬─────────────┬────────────────────┬─────────────┐
+    │ #  │ 步骤描述     │ 接口               │ 说明         │
+    ├────┼─────────────┼────────────────────┼─────────────┤
+    │ 1  │ 用户登录     │ POST /api/login   │ 提取: token │
+    │ 2  │ 查询用户     │ GET /api/users    │ 使用: token │
+    └────┴─────────────┴────────────────────┴─────────────┘
+    
+    请确认或修改...
+
+用户: 确认
+AI: [调用 GetCurrentDocument → GenerateTestPlanFromOutline]
+    
+    ✅ 测试计划已生成：
+    {
+      ""name"": ""测试计划 - 测试登录后查询用户列表"",
+      ""steps"": [...]
+    }
+    
+    如需保存请输入: save-plan [计划名称]
+";
+}
+else if (hasApiSkill)
+{
+    var skillList = string.Join(", ", apiSkillNames);
+    systemMessage = $@"
+你是 API 测试专家。系统已发现以下 API Skills 可用: {skillList}
+
+═══════════════════════════════════════════════════════════════
+核心规则（必须遵守）
+═══════════════════════════════════════════════════════════════
+⚠️ 生成测试计划时，必须调用 OptimizedPlanner 函数！
+⚠️ 不要自己手写测试计划大纲或 JSON！
+
+═══════════════════════════════════════════════════════════════
+操作流程
+═══════════════════════════════════════════════════════════════
+1️⃣ 加载 API 文档：
+   Skill.LoadSkillReference(""cloudcomputer-api"", ""user"")
+   Skill.LoadSkillReference(""cloudcomputer-api"", ""machine"")
+
+2️⃣ 从加载的模块内容中提取 API 信息，构建 OpenAPI JSON：
+   根据模块中的 API 描述（路径、方法、请求体），构建如下格式：
+   {{
+     ""openapi"": ""3.0.0"",
+     ""info"": {{ ""title"": ""API名称"", ""version"": ""1.0.0"" }},
+     ""paths"": {{
+       ""/api/User/loginByPassword"": {{
+         ""post"": {{
+           ""summary"": ""登录"",
+           ""requestBody"": {{ ""content"": {{ ""application/json"": {{ ""schema"": {{...}} }} }} }},
+           ""responses"": {{ ""200"": {{ ""description"": ""成功"", ""content"": {{...}} }} }}
+         }}
+       }}
+     }}
+   }}
+
+3️⃣ 调用 OptimizedPlanner 生成测试计划（⭐必须调用）：
+   OptimizedPlanner.GenerateTestPlanOptimized(
+       requirement: ""用户需求描述"",
+       apiDocJson: ""上面构建的 OpenAPI JSON""
+   )
+
+4️⃣ 保存测试计划：
+   PlanPersistence.SaveTestPlanAsync(测试计划JSON, ""计划名称"")
+
+═══════════════════════════════════════════════════════════════
+示例
+═══════════════════════════════════════════════════════════════
+用户: 测试登录和新增虚拟机
+AI 操作:
+1. Skill.LoadSkillReference(""cloudcomputer-api"", ""user"")
+2. Skill.LoadSkillReference(""cloudcomputer-api"", ""machine"")
+3. 构建包含 loginByPassword 和 add 接口的 OpenAPI JSON
+4. OptimizedPlanner.GenerateTestPlanOptimized(需求, apiDocJson)
+5. PlanPersistence.SaveTestPlanAsync(结果, ""虚拟机管理测试"")
+";
+}
+else
+{
+    systemMessage = @"API 测试专家。请先加载 API 文档。
+
+加载方式：
+1. 从 URL 加载：ApiDocument.LoadApiDocumentFromUrl(""http://example.com/swagger.json"")
+2. 从本地文件加载：ApiDocument.LoadApiDocumentFromUrl(""C:\path\to\api-doc.json"")
+3. 直接提供 JSON：ApiDocument.LoadApiDocumentFromText(json内容)
+4. 使用 Skill：Skill.ListSkills() 查看可用的 API Skills
+
+文档加载后，再描述测试需求。";
+}
 
 history.AddSystemMessage(systemMessage);
 
@@ -231,12 +377,13 @@ var agentSettings = new OpenAIPromptExecutionSettings
 Console.WriteLine("┌──────────────────────────────────────────────────────────────┐");
 Console.WriteLine("│                        可用命令                               │");
 Console.WriteLine("├──────────────────────────────────────────────────────────────┤");
-Console.WriteLine("│  img <图片路径> [描述]   分析图片并生成测试计划               │");
+Console.WriteLine("│  img <图片路径> [描述]   提取图片文本并分析需求               │");
 Console.WriteLine("│  plugins                 列出已加载的插件                     │");
 Console.WriteLine("│  add-mcp <名称> <命令>   动态添加 MCP 服务                    │");
 Console.WriteLine("│  list-plans              列出已保存的测试计划                 │");
 Console.WriteLine("│  save-plan [名称]        保存最近生成的测试计划               │");
 Console.WriteLine("│  run-plan <名称>         执行测试计划                         │");
+Console.WriteLine("│  savelog [名称]          保存控制台输出到日志文件             │");
 Console.WriteLine("│  clear                   清空对话历史                         │");
 Console.WriteLine("│  status                  查看当前状态                         │");
 Console.WriteLine("│  help                    显示帮助信息                         │");
@@ -248,9 +395,13 @@ if (isApiDocPreloaded)
 {
     LogSuccess("就绪", "API 文档已加载，可以直接描述测试需求");
 }
+else if (hasApiSkill)
+{
+    LogSuccess("就绪", $"API Skills 已就绪 ({string.Join(", ", apiSkillNames)})，Agent 将按需加载文档");
+}
 else
 {
-    LogWarn("就绪", "API 文档未加载，请先提供 API 文档 URL");
+    LogWarn("就绪", "API 文档未加载，请先提供 API 文档 URL 或配置 Skill");
 }
 Console.WriteLine();
 
@@ -264,72 +415,10 @@ JsonSerializerOptions JsonSerializerOption = new()
     NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
 };
 
-async Task ExecuteSavedPlanAsync(string identifier)
-{
-    try
-    {
-        LogInfo("执行", $"加载测试文件: {identifier}");
-        var planJson = await planStorageService.LoadPlanJsonAsync(identifier);
-        var plan = JsonSerializer.Deserialize<TestPlan>(planJson, JsonSerializerOption);
-        if (plan == null)
-        {
-            LogError("执行", "无法解析测试计划文件");
-            return;
-        }
-
-        plan.Status = TestPlanStatus.Confirmed;
-        var normalizedJson = JsonSerializer.Serialize(plan);
-
-        LogInfo("执行", "正在执行测试计划...");
-        Console.WriteLine();
-        var report = await testExecutorPlugin.ExecuteTestPlan(normalizedJson);
-        Console.WriteLine(report);
-    }
-    catch (Exception ex)
-    {
-        LogError("执行", $"无法执行测试计划: {ex.Message}");
-    }
-}
-
-void ShowHelp()
-{
-    Console.WriteLine();
-    Console.WriteLine("┌──────────────────────────────────────────────────────────────┐");
-    Console.WriteLine("│                        帮助信息                               │");
-    Console.WriteLine("├──────────────────────────────────────────────────────────────┤");
-    Console.WriteLine("│                                                              │");
-    Console.WriteLine("│  💬 对话命令:                                                 │");
-    Console.WriteLine("│     直接输入测试需求，如：\"测试登录功能\"                      │");
-    Console.WriteLine("│                                                              │");
-    Console.WriteLine("│  🖼️  图片分析:                                                │");
-    Console.WriteLine("│     img <路径>           分析图片内容                         │");
-    Console.WriteLine("│     img <路径> <描述>    带提示词分析图片                     │");
-    Console.WriteLine("│                                                              │");
-    Console.WriteLine("│  📦 插件管理:                                                 │");
-    Console.WriteLine("│     plugins              查看已加载插件                       │");
-    Console.WriteLine("│     add-mcp <名> <命令>  动态添加 MCP 服务                    │");
-    Console.WriteLine("│                                                              │");
-    Console.WriteLine("│  📋 测试计划:                                                 │");
-    Console.WriteLine("│     save-plan [名称]     保存最近生成的测试计划               │");
-    Console.WriteLine("│     list-plans           列出所有测试计划                     │");
-    Console.WriteLine("│     run-plan <名称>      执行指定计划                         │");
-    Console.WriteLine("│                                                              │");
-    Console.WriteLine("│  ⚙️  系统命令:                                                │");
-    Console.WriteLine("│     status               查看系统状态                         │");
-    Console.WriteLine("│     clear                清空对话历史                         │");
-    Console.WriteLine("│     exit                 退出程序                             │");
-    Console.WriteLine("│                                                              │");
-    Console.WriteLine("│  ⌨️  快捷键:                                                  │");
-    Console.WriteLine("│     Ctrl+C               中断当前回复                         │");
-    Console.WriteLine("│                                                              │");
-    Console.WriteLine("└──────────────────────────────────────────────────────────────┘");
-    Console.WriteLine();
-}
-
 // 命令行参数处理
 if (args.Length >= 2 && string.Equals(args[0], "run-plan", StringComparison.OrdinalIgnoreCase))
 {
-    await ExecuteSavedPlanAsync(args[1]);
+    await PlanExecution.ExecuteSavedPlanAsync(args[1], planStorageService, testExecutorPlugin, JsonSerializerOption);
     await pluginManager.DisposeAsync();
     return;
 }
@@ -353,7 +442,7 @@ while (true)
     // help 命令
     if (string.Equals(userInput, "help", StringComparison.OrdinalIgnoreCase))
     {
-        ShowHelp();
+        PlanExecution.ShowHelp();
         continue;
     }
 
@@ -482,7 +571,7 @@ while (true)
             Console.WriteLine();
             continue;
         }
-        await ExecuteSavedPlanAsync(parts[1]);
+        await PlanExecution.ExecuteSavedPlanAsync(parts[1], planStorageService, testExecutorPlugin, JsonSerializerOption);
         continue;
     }
 
@@ -504,19 +593,31 @@ while (true)
             LogInfo("保存", "正在保存测试计划...");
             var filePath = await planStorageService.SavePlanJsonAsync(lastGeneratedPlanJson, planName);
             LogSuccess("保存", $"测试计划已保存至: {filePath}");
-            
-            // 生成运行脚本
-            var scripts = planStorageService.GenerateRunnerScripts(filePath);
-            LogInfo("脚本", $"已生成运行脚本:");
-            Console.WriteLine($"  • Windows: {scripts.cmdPath}");
-            Console.WriteLine($"  • Linux/Mac: {scripts.shPath}");
-            
-            // 清空已保存的计划
-            lastGeneratedPlanJson = null;
         }
         catch (Exception ex)
         {
             LogError("保存", $"保存失败: {ex.Message}");
+        }
+        Console.WriteLine();
+        continue;
+    }
+
+    // savelog 命令 - 保存控制台输出到日志文件
+    if (userInput.StartsWith("savelog", StringComparison.OrdinalIgnoreCase))
+    {
+        var parts = userInput.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        var logFileName = parts.Length > 1 ? parts[1] : null;
+
+        try
+        {
+            LogInfo("日志", "正在保存控制台输出...");
+            var logFilePath = await consoleLogger.SaveToFileAsync(logFileName);
+            LogSuccess("日志", $"控制台输出已保存至: {logFilePath}");
+            LogInfo("日志", $"日志大小: {consoleLogger.BufferSize:N0} 字符");
+        }
+        catch (Exception ex)
+        {
+            LogError("日志", $"保存失败: {ex.Message}");
         }
         Console.WriteLine();
         continue;
@@ -546,30 +647,30 @@ while (true)
         try
         {
             Console.WriteLine();
-            LogInfo("Vision", "正在分析图片...");
+            LogInfo("Vision", "正在提取图片文本...");
             var sw = Stopwatch.StartNew();
             var imageDescription = await visionAgent.ExtractTestRequirementAsync(imgPath);
             sw.Stop();
 
             Console.WriteLine();
             Console.WriteLine("┌──────────────────────────────────────────────────────────────┐");
-            Console.WriteLine("│                      📷 图片分析结果                          │");
+            Console.WriteLine("│                      📷 图片文本提取结果                      │");
             Console.WriteLine("├──────────────────────────────────────────────────────────────┤");
             Console.WriteLine(imageDescription);
             Console.WriteLine("└──────────────────────────────────────────────────────────────┘");
-            LogInfo("Vision", $"分析耗时: {sw.ElapsedMilliseconds} ms");
+            LogInfo("Vision", $"提取耗时: {sw.ElapsedMilliseconds} ms");
             Console.WriteLine();
 
-            Console.Write("是否将分析结果发送给主 Agent 生成测试计划？(y/n): ");
+            Console.Write("是否将提取的文本发送给主 Agent 进行需求分析？(y/n): ");
             var confirm = Console.ReadLine()?.Trim().ToLowerInvariant();
 
             if (confirm is "y" or "yes" or "是")
             {
                 Console.WriteLine();
-                LogInfo("Agent", "正在生成测试计划...");
+                LogInfo("Agent", "正在分析需求...");
                 Console.WriteLine();
                 
-                var contextMessage = $"[图片分析结果]\n{imageDescription}\n\n请根据以上内容生成 API 测试计划。";
+                var contextMessage = $"[图片提取的文本内容]\n{imageDescription}\n\n请先分析这些文本内容，理解用户的测试需求。不要立即生成测试计划，先与我确认需求理解是否正确。";
                 history.AddUserMessage(contextMessage);
                 messageCount++;
 
@@ -592,12 +693,12 @@ while (true)
                 Console.WriteLine("\n");
                 history.AddAssistantMessage(full.ToString());
 
-                // 保存最近生成的测试计划
-                lastGeneratedPlanJson = full.ToString();
+                // 注意：此时不提取测试计划，因为是分析阶段
+                // lastGeneratedPlanJson 暂不设置，等用户确认后再生成计划
             }
             else
             {
-                LogInfo("Vision", "已取消，分析结果未发送");
+                LogInfo("Vision", "已取消，文本内容未发送");
                 Console.WriteLine();
             }
         }
@@ -696,69 +797,17 @@ Console.WriteLine();
 // ============================================================
 // 辅助方法
 // ============================================================
-static void ResolveEnvVariables(AgentConfig config)
-{
-    config.MainModel.ApiKey = ResolveEnv(config.MainModel.ApiKey);
-    if (config.VisionModel != null)
-    {
-        config.VisionModel.ApiKey = ResolveEnv(config.VisionModel.ApiKey);
-    }
-}
 
-static string ResolveEnv(string input)
-{
-    if (string.IsNullOrEmpty(input)) return input;
-    
-    return Regex.Replace(input, @"\$\{([^}]+)\}", match =>
-    {
-        var varName = match.Groups[1].Value;
-        return Environment.GetEnvironmentVariable(varName) ?? match.Value;
-    });
-}
-
-static void LogInfo(string tag, string message)
-{
-    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ℹ️  [{tag}] {message}");
-}
-
-static void LogSuccess(string tag, string message)
-{
-    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ✅ [{tag}] {message}");
-}
-
-static void LogWarn(string tag, string message)
-{
-    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ⚠️  [{tag}] {message}");
-}
-
-static void LogError(string tag, string message)
-{
-    Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] ❌ [{tag}] {message}");
-}
-
-static string TruncatePath(string path, int maxLength)
-{
-    if (path.Length <= maxLength) return path;
-    return "..." + path[^(maxLength - 3)..];
-}
-
-static void TryExtractTestPlan(string responseText, ref string? lastGeneratedPlanJson)
+void TryExtractTestPlan(string responseText, ref string? lastGeneratedPlanJson)
 {
     try
     {
-        // 尝试从响应提取 JSON（支持 markdown 代码块）
-        var jsonStart = responseText.IndexOf('{');
-        var jsonEnd = responseText.LastIndexOf('}');
-        
-        if (jsonStart >= 0 && jsonEnd > jsonStart)
+        if (TryNormalizeTestPlanJson(responseText, JsonSerializerOption, out var normalized, out _))
         {
-            var potentialJson = responseText.Substring(jsonStart, jsonEnd - jsonStart + 1);
-            
-            // 验证是否为有效的测试计划 JSON
-            var testPlan = JsonSerializer.Deserialize<TestPlan>(potentialJson);
+            var testPlan = JsonSerializer.Deserialize<TestPlan>(normalized, JsonSerializerOption);
             if (testPlan?.Steps != null && testPlan.Steps.Count > 0)
             {
-                lastGeneratedPlanJson = potentialJson;
+                lastGeneratedPlanJson = normalized;
                 Console.WriteLine();
                 LogSuccess("提示", "检测到测试计划，如需保存请输入: save-plan [计划名称]");
                 Console.WriteLine();
