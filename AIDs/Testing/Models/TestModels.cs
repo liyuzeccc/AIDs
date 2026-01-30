@@ -93,6 +93,12 @@ public sealed class TestStep
     public string? Name { get; set; }
     [JsonPropertyName("description")]
     public string Description { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 是否跳过该步骤
+    /// </summary>
+    [JsonPropertyName("skip")]
+    public bool Skip { get; set; } = false;
     
     /// <summary>
     /// 步骤类型: "http" (默认) 或 "mcp"

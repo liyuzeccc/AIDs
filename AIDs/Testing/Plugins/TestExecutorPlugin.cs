@@ -159,6 +159,14 @@ public sealed class TestExecutorPlugin
             Status = TestStepStatus.Running
         };
 
+        if (step.Skip)
+        {
+            result.Status = TestStepStatus.Skipped;
+            result.ErrorMessage = "步骤已标记为跳过";
+            result.ExecutionTime = sw.Elapsed;
+            return result;
+        }
+
         try
         {
             if (string.IsNullOrWhiteSpace(step.Method) || string.IsNullOrWhiteSpace(step.Url))
