@@ -299,35 +299,6 @@ API 端点列表：
         }
     }
 
-    /// <summary>
-    /// 一键生成（包含大纲确认）- 用于自动化场景
-    /// </summary>
-    [KernelFunction, Description("一键生成完整测试计划（自动确认大纲）")]
-    public async Task<string> GenerateTestPlanOptimized(
-        [Description("用户需求描述")] string requirement,
-        [Description("API 文档 JSON 内容")] string apiDocJson,
-        [Description("澄清的信息 JSON")] string? clarifiedInfoJson = null)
-    {
-        Log("一键生成", "========== 开始一键生成 ==========");
-        
-        // 阶段1: 生成大纲
-        var outlineResult = await GenerateTestPlanOutline(requirement, apiDocJson, clarifiedInfoJson);
-        
-        // 检查大纲是否成功生成（通过检查缓存的大纲有效性）
-        if (_currentOutline == null || _currentOutline.Steps.Count == 0)
-        {
-            Log("一键生成", $"? 大纲生成失败（缓存无效），终止");
-            return outlineResult;
-        }
-        
-        Log("一键生成", $"? 大纲生成成功，共 {_currentOutline.Steps.Count} 个步骤，自动确认并继续...");
-        
-        // 阶段2-4: 生成完整计划
-        var result = await GenerateTestPlanFromOutline(apiDocJson, clarifiedInfoJson);
-        Log("一键生成", "========== 一键生成完成 ==========");
-        return result;
-    }
-
     #endregion
 
     #region 阶段2: Schema 提取逻辑
@@ -631,7 +602,21 @@ API 端点列表：
                 }
 
                 // Assertion
-                step["assertion"] = new { expectedStatusCode = 200 };
+                if (ShouldAssertIsSucceeded(schema))
+                {
+                    step["assertion"] = new
+                    {
+                        expectedStatusCode = 200,
+                        expectedFields = new Dictionary<string, object>
+                        {
+                            ["isSucceeded"] = "true"
+                        }
+                    };
+                }
+                else
+                {
+                    step["assertion"] = new { expectedStatusCode = 200 };
+                }
 
                 // VariableExtractions
                 if (hasTestData && testData.ExtractVars.ValueKind == JsonValueKind.Array)
@@ -711,6 +696,55 @@ API 端点列表：
         Log("阶段4", $"测试计划组装完成: name={result.name}, baseUrl={result.baseUrl}");
 
         return result;
+    }
+
+    private static bool ShouldAssertIsSucceeded(StepSchema schema)
+    {
+        if (string.IsNullOrWhiteSpace(schema.ResponseSchema))
+            return false;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(schema.ResponseSchema);
+            return ContainsIsSucceeded(doc.RootElement);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ContainsIsSucceeded(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+            return false;
+
+        if (element.TryGetProperty("properties", out var properties) &&
+            properties.ValueKind == JsonValueKind.Object &&
+            properties.TryGetProperty("isSucceeded", out _))
+        {
+            return true;
+        }
+
+        if (element.TryGetProperty("allOf", out var allOf) && allOf.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in allOf.EnumerateArray())
+                if (ContainsIsSucceeded(item)) return true;
+        }
+
+        if (element.TryGetProperty("anyOf", out var anyOf) && anyOf.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in anyOf.EnumerateArray())
+                if (ContainsIsSucceeded(item)) return true;
+        }
+
+        if (element.TryGetProperty("oneOf", out var oneOf) && oneOf.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in oneOf.EnumerateArray())
+                if (ContainsIsSucceeded(item)) return true;
+        }
+
+        return false;
     }
 
     #endregion

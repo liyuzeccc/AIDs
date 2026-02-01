@@ -12,6 +12,18 @@ internal static class TestPlanNormalizer
         errorReason = string.Empty;
 
         var debugMode = Environment.GetEnvironmentVariable("DEBUG_MODE") == "true";
+        var originalInput = input ?? string.Empty;
+        string Preview(string s, int max = 200)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            var text = s.Replace("\r", " ").Replace("\n", " ");
+            return text.Length <= max ? text : text[..max] + "...";
+        }
+        if (debugMode)
+        {
+            Console.WriteLine($"[调试] TryNormalizeTestPlanJson: 原始输入长度={input?.Length ?? 0}");
+            Console.WriteLine($"[调试] TryNormalizeTestPlanJson: 原始输入预览={Preview(input)}");
+        }
 
         if (string.IsNullOrWhiteSpace(input))
         {
@@ -20,25 +32,89 @@ internal static class TestPlanNormalizer
             return false;
         }
 
-        // 优先从 markdown 代码块中提取
-        var fencedStart = input.IndexOf("```", StringComparison.Ordinal);
-        if (fencedStart >= 0)
+        // 优先从 markdown 代码块中提取（可能存在多个代码块）
+        static bool ContainsToken(string text, string token)
+            => text.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0;
+
+        var fencedBlocks = new List<string>();
+        var searchIndex = 0;
+        while (true)
         {
-            var fencedEnd = input.IndexOf("```", fencedStart + 3, StringComparison.Ordinal);
-            if (fencedEnd > fencedStart)
+            var start = input.IndexOf("```", searchIndex, StringComparison.Ordinal);
+            if (start < 0) break;
+            var end = input.IndexOf("```", start + 3, StringComparison.Ordinal);
+            if (end <= start) break;
+
+            var fenced = input.Substring(start + 3, end - (start + 3));
+            fenced = fenced.TrimStart('\r', '\n').Trim();
+            if (fenced.StartsWith("json", StringComparison.OrdinalIgnoreCase))
             {
-                var fenced = input.Substring(fencedStart + 3, fencedEnd - (fencedStart + 3));
-                fenced = fenced.TrimStart('\r', '\n').Trim();
-                if (fenced.StartsWith("json", StringComparison.OrdinalIgnoreCase))
+                fenced = fenced[4..].Trim();
+            }
+            if (!string.IsNullOrWhiteSpace(fenced))
+            {
+                fencedBlocks.Add(fenced);
+            }
+
+            searchIndex = end + 3;
+        }
+
+        if (fencedBlocks.Count > 0)
+        {
+            var bestIndex = -1;
+            var bestScore = int.MinValue;
+
+            for (var i = 0; i < fencedBlocks.Count; i++)
+            {
+                var block = fencedBlocks[i];
+                var score = 0;
+            var hasJsonBrace = block.IndexOf('{') >= 0 && block.LastIndexOf('}') > block.IndexOf('{');
+            if (hasJsonBrace) score += 2;
+
+                if (ContainsToken(block, "\"steps\"")) score += 3;
+                if (ContainsToken(block, "\"testcases\"") || ContainsToken(block, "\"testCases\"")) score += 3;
+                if (ContainsToken(block, "\"testPlan\"")) score += 2;
+                if (ContainsToken(block, "\"stepNumber\"")) score += 1;
+
+                // OpenAPI 文档特征（降低优先级）
+                if (ContainsToken(block, "\"openapi\"")) score -= 4;
+                if (ContainsToken(block, "\"paths\"") && ContainsToken(block, "\"servers\"")) score -= 2;
+
+                if (score > bestScore)
                 {
-                    fenced = fenced[4..].Trim();
+                    bestScore = score;
+                    bestIndex = i;
                 }
-                input = fenced;
+            }
+
+            var selectedIndex = bestIndex >= 0 ? bestIndex : fencedBlocks.Count - 1;
+            input = fencedBlocks[selectedIndex];
+
+            if (debugMode)
+            {
+                Console.WriteLine($"[调试] TryNormalizeTestPlanJson: 检测到围栏代码块数量={fencedBlocks.Count}");
+                Console.WriteLine($"[调试] TryNormalizeTestPlanJson: 选择围栏索引={selectedIndex}, score={bestScore}");
+                Console.WriteLine($"[调试] TryNormalizeTestPlanJson: 围栏内容预览={Preview(input)}");
             }
         }
 
         var jsonStart = input.IndexOf('{');
         var jsonEnd = input.LastIndexOf('}');
+        if (debugMode)
+        {
+            Console.WriteLine($"[调试] TryNormalizeTestPlanJson: JSON 边界 start={jsonStart}, end={jsonEnd}");
+        }
+        if (jsonStart < 0 && fencedBlocks.Count > 0)
+        {
+            // 围栏块非 JSON，回退到原始输入再尝试一次
+            jsonStart = originalInput.IndexOf('{');
+            jsonEnd = originalInput.LastIndexOf('}');
+            if (debugMode)
+            {
+                Console.WriteLine($"[调试] TryNormalizeTestPlanJson: 回退原始输入 JSON 边界 start={jsonStart}, end={jsonEnd}");
+            }
+            input = originalInput;
+        }
         if (jsonStart < 0 || jsonEnd <= jsonStart)
         {
             errorReason = "未找到 JSON 对象边界";
@@ -49,6 +125,11 @@ internal static class TestPlanNormalizer
         var candidate = input.Substring(jsonStart, jsonEnd - jsonStart + 1);
         candidate = candidate.Trim();
         candidate = candidate.TrimStart('\uFEFF');
+        if (debugMode)
+        {
+            Console.WriteLine($"[调试] TryNormalizeTestPlanJson: candidate 长度={candidate.Length}");
+            Console.WriteLine($"[调试] TryNormalizeTestPlanJson: candidate 预览={Preview(candidate)}");
+        }
 
         var parseOptions = new JsonDocumentOptions
         {

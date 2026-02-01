@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AIDs.Mcp;
 using AIDs.Testing.Models;
 using Microsoft.SemanticKernel;
 using System.ComponentModel;
@@ -17,6 +18,7 @@ public sealed class TestExecutorPlugin
     private readonly HttpClient _httpClient = new();
     private readonly Dictionary<string, string> _variableContext = new();
     private readonly bool _debug = Environment.GetEnvironmentVariable("DEBUG_MODE") == "true";
+    private readonly IMcpClientResolver? _mcpClientResolver;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -31,6 +33,7 @@ public sealed class TestExecutorPlugin
     public TestExecutorPlugin(object? pluginManager, object? kernel, object? configuration)
     {
         // 保持兼容性，接受但忽略这些参数
+        _mcpClientResolver = pluginManager as IMcpClientResolver;
     }
 
     [KernelFunction, Description("执行完整测试计划（必须先确认）")]
@@ -155,6 +158,7 @@ public sealed class TestExecutorPlugin
         {
             StepNumber = step.StepNumber,
             Description = step.Description,
+            StepType = step.StepType,
             ExecutedAt = DateTimeOffset.UtcNow,
             Status = TestStepStatus.Running
         };
@@ -165,6 +169,11 @@ public sealed class TestExecutorPlugin
             result.ErrorMessage = "步骤已标记为跳过";
             result.ExecutionTime = sw.Elapsed;
             return result;
+        }
+
+        if (step.IsMcpStep)
+        {
+            return await ExecuteMcpStepAsync(step, result, sw);
         }
 
         try
@@ -330,104 +339,7 @@ public sealed class TestExecutorPlugin
                 result.Status = response.IsSuccessStatusCode ? TestStepStatus.Passed : TestStepStatus.Failed;
             }
 
-            if (step.VariableExtractions != null && !string.IsNullOrEmpty(result.ResponseBody))
-            {
-                result.ExtractedVariables = new Dictionary<string, string>();
-                try
-                {
-                    if (_debug)
-                    {
-                        Console.WriteLine($"\n[调试] ════════════════════════════════════════");
-                        Console.WriteLine($"[调试] 开始提取变量");
-                        Console.WriteLine($"[调试] 响应体长度: {result.ResponseBody.Length} 字符");
-                    }
-
-                    var responseJson = JsonDocument.Parse(result.ResponseBody);
-
-                    foreach (var extraction in step.VariableExtractions)
-                    {
-                        if (_debug)
-                        {
-                            Console.WriteLine($"\n[调试] 变量提取配置:");
-                            Console.WriteLine($"[调试]   variableName: {extraction.VariableName}");
-                            Console.WriteLine($"[调试]   jsonPath: {extraction.JsonPath}");
-                        }
-
-                        var value = ExtractJsonPath(responseJson.RootElement, extraction.JsonPath);
-                        if (value != null)
-                        {
-                            _variableContext[extraction.VariableName] = value;
-                            result.ExtractedVariables[extraction.VariableName] = value;
-                            if (_debug)
-                            {
-                                var displayValue = SafeSubstring(value, 100);
-                                Console.WriteLine($"[调试] ? 直接提取成功");
-                                Console.WriteLine($"[调试]   值: {displayValue}");
-                                Console.WriteLine($"[调试]   已保存到上下文");
-                            }
-                        }
-                        else
-                        {
-                            if (_debug)
-                            {
-                                Console.WriteLine($"[调试] ? 直接提取失败 (JsonPath 不匹配)");
-                                Console.WriteLine($"[调试]   尝试 AI 启发式恢复...");
-                            }
-                            // 提取失败，尝试通过 AI 协助找到正确的路径
-                            var recovery = await TryRecoverVariableExtractionWithModelAsync(
-                                result.ResponseBody, 
-                                responseJson.RootElement, 
-                                extraction.VariableName,
-                                extraction.JsonPath  // 传入原始 JsonPath 作为上下文
-                            );
-                            if (recovery.Recovered && recovery.Value != null)
-                            {
-                                _variableContext[extraction.VariableName] = recovery.Value;
-                                result.ExtractedVariables[extraction.VariableName] = recovery.Value;
-                                if (_debug)
-                                {
-                                    var displayValue = SafeSubstring(recovery.Value, 100);
-                                    Console.WriteLine($"[调试] ? AI 恢复成功");
-                                    Console.WriteLine($"[调试]   值: {displayValue}");
-                                    Console.WriteLine($"[调试]   已保存到上下文");
-                                }
-                            }
-                            else
-                            {
-                                if (_debug)
-                                {
-                                    Console.WriteLine($"[调试] ? 无法提取变量");
-                                    Console.WriteLine($"[调试]   原因: JsonPath '{extraction.JsonPath}' 未找到且 AI 无法恢复");
-                                    Console.WriteLine($"[调试]   ?? 建议:");
-                                    Console.WriteLine($"[调试]      1. 检查 JsonPath 是否正确");
-                                    Console.WriteLine($"[调试]      2. 检查响应 JSON 结构是否与期望一致");
-                                    Console.WriteLine($"[调试]      3. 启用 DEBUG_MODE 查看响应内容");
-                                }
-                            }
-                        }
-                    }
-                    
-                    if (_debug)
-                    {
-                        Console.WriteLine($"\n[调试] 变量提取完成");
-                        Console.WriteLine($"[调试] 当前上下文变量数: {_variableContext.Count}");
-                        foreach (var kv in _variableContext)
-                        {
-                            var displayValue = SafeSubstring(kv.Value, 50);
-                            Console.WriteLine($"[调试]   ? {kv.Key} = {displayValue}");
-                        }
-                        Console.WriteLine($"[调试] ════════════════════════════════════════\n");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    if (_debug)
-                    {
-                        Console.WriteLine($"[调试] ? 变量提取异常: {ex.Message}");
-                        Console.WriteLine($"[调试] 堆栈跟踪: {ex.StackTrace}");
-                    }
-                }
-            }
+            await ExtractVariablesAsync(step, result);
         }
         catch (Exception ex)
         {
@@ -437,6 +349,207 @@ public sealed class TestExecutorPlugin
         }
 
         return result;
+    }
+
+    private async Task<TestStepResult> ExecuteMcpStepAsync(TestStep step, TestStepResult result, Stopwatch sw)
+    {
+        try
+        {
+            if (_mcpClientResolver == null)
+            {
+                result.Status = TestStepStatus.Failed;
+                result.ErrorMessage = "未配置 MCP 客户端解析器";
+                result.ExecutionTime = sw.Elapsed;
+                return result;
+            }
+
+            if (string.IsNullOrWhiteSpace(step.McpServiceName) || string.IsNullOrWhiteSpace(step.McpToolName))
+            {
+                result.Status = TestStepStatus.Failed;
+                result.ErrorMessage = "MCP 步骤缺少 mcpServiceName 或 mcpToolName";
+                result.ExecutionTime = sw.Elapsed;
+                return result;
+            }
+
+            var mcpClient = _mcpClientResolver.GetMcpClient(step.McpServiceName);
+            if (mcpClient == null)
+            {
+                result.Status = TestStepStatus.Failed;
+                result.ErrorMessage = $"MCP 服务不存在: {step.McpServiceName}";
+                result.ExecutionTime = sw.Elapsed;
+                return result;
+            }
+
+            var arguments = BuildMcpArguments(step.McpToolArguments);
+            var toolResult = await mcpClient.CallToolAsync(step.McpToolName, arguments);
+
+            var resultJson = JsonSerializer.Serialize(toolResult, JsonOptions);
+            result.McpServiceName = step.McpServiceName;
+            result.McpToolName = step.McpToolName;
+            result.McpResult = resultJson;
+            result.ResponseBody = ExtractMcpResponseBody(toolResult, resultJson);
+            result.ExecutionTime = sw.Elapsed;
+            result.Status = TestStepStatus.Passed;
+
+            await ExtractVariablesAsync(step, result);
+        }
+        catch (Exception ex)
+        {
+            result.Status = TestStepStatus.Failed;
+            result.ErrorMessage = ex.Message;
+            result.ExecutionTime = sw.Elapsed;
+        }
+
+        return result;
+    }
+
+    private string ExtractMcpResponseBody(JsonElement toolResult, string fallbackJson)
+    {
+        try
+        {
+            if (toolResult.ValueKind == JsonValueKind.Object
+                && toolResult.TryGetProperty("content", out var content)
+                && content.ValueKind == JsonValueKind.Array
+                && content.GetArrayLength() > 0)
+            {
+                var first = content[0];
+                if (first.ValueKind == JsonValueKind.Object
+                    && first.TryGetProperty("text", out var textEl)
+                    && textEl.ValueKind == JsonValueKind.String)
+                {
+                    var text = textEl.GetString();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        return text;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // ignore and fallback
+        }
+
+        return fallbackJson;
+    }
+
+    private JsonElement BuildMcpArguments(JsonElement? arguments)
+    {
+        if (!arguments.HasValue || arguments.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return JsonDocument.Parse("{}").RootElement;
+        }
+
+        var raw = arguments.Value.ValueKind == JsonValueKind.String
+            ? arguments.Value.GetString() ?? "{}"
+            : arguments.Value.GetRawText();
+
+        raw = ReplaceVariablesSafe(raw);
+        return JsonDocument.Parse(raw).RootElement;
+    }
+
+    private async Task ExtractVariablesAsync(TestStep step, TestStepResult result)
+    {
+        if (step.VariableExtractions == null || string.IsNullOrEmpty(result.ResponseBody))
+        {
+            return;
+        }
+
+        result.ExtractedVariables = new Dictionary<string, string>();
+        try
+        {
+            if (_debug)
+            {
+                Console.WriteLine($"\n[调试] ════════════════════════════════════════");
+                Console.WriteLine($"[调试] 开始提取变量");
+                Console.WriteLine($"[调试] 响应体长度: {result.ResponseBody.Length} 字符");
+            }
+
+            var responseJson = JsonDocument.Parse(result.ResponseBody);
+
+            foreach (var extraction in step.VariableExtractions)
+            {
+                if (_debug)
+                {
+                    Console.WriteLine($"\n[调试] 变量提取配置:");
+                    Console.WriteLine($"[调试]   variableName: {extraction.VariableName}");
+                    Console.WriteLine($"[调试]   jsonPath: {extraction.JsonPath}");
+                }
+
+                var value = ExtractJsonPath(responseJson.RootElement, extraction.JsonPath);
+                if (value != null)
+                {
+                    _variableContext[extraction.VariableName] = value;
+                    result.ExtractedVariables[extraction.VariableName] = value;
+                    if (_debug)
+                    {
+                        var displayValue = SafeSubstring(value, 100);
+                        Console.WriteLine($"[调试] ? 直接提取成功");
+                        Console.WriteLine($"[调试]   值: {displayValue}");
+                        Console.WriteLine($"[调试]   已保存到上下文");
+                    }
+                }
+                else
+                {
+                    if (_debug)
+                    {
+                        Console.WriteLine($"[调试] ? 直接提取失败 (JsonPath 不匹配)");
+                        Console.WriteLine($"[调试]   尝试 AI 启发式恢复...");
+                    }
+                    // 提取失败，尝试通过 AI 协助找到正确的路径
+                    var recovery = await TryRecoverVariableExtractionWithModelAsync(
+                        result.ResponseBody, 
+                        responseJson.RootElement, 
+                        extraction.VariableName,
+                        extraction.JsonPath  // 传入原始 JsonPath 作为上下文
+                    );
+                    if (recovery.Recovered && recovery.Value != null)
+                    {
+                        _variableContext[extraction.VariableName] = recovery.Value;
+                        result.ExtractedVariables[extraction.VariableName] = recovery.Value;
+                        if (_debug)
+                        {
+                            var displayValue = SafeSubstring(recovery.Value, 100);
+                            Console.WriteLine($"[调试] ? AI 恢复成功");
+                            Console.WriteLine($"[调试]   值: {displayValue}");
+                            Console.WriteLine($"[调试]   已保存到上下文");
+                        }
+                    }
+                    else
+                    {
+                        if (_debug)
+                        {
+                            Console.WriteLine($"[调试] ? 无法提取变量");
+                            Console.WriteLine($"[调试]   原因: JsonPath '{extraction.JsonPath}' 未找到且 AI 无法恢复");
+                            Console.WriteLine($"[调试]   ?? 建议:");
+                            Console.WriteLine($"[调试]      1. 检查 JsonPath 是否正确");
+                            Console.WriteLine($"[调试]      2. 检查响应 JSON 结构是否与期望一致");
+                            Console.WriteLine($"[调试]      3. 启用 DEBUG_MODE 查看响应内容");
+                        }
+                    }
+                }
+            }
+            
+            if (_debug)
+            {
+                Console.WriteLine($"\n[调试] 变量提取完成");
+                Console.WriteLine($"[调试] 当前上下文变量数: {_variableContext.Count}");
+                foreach (var kv in _variableContext)
+                {
+                    var displayValue = SafeSubstring(kv.Value, 50);
+                    Console.WriteLine($"[调试]   ? {kv.Key} = {displayValue}");
+                }
+                Console.WriteLine($"[调试] ════════════════════════════════════════\n");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (_debug)
+            {
+                Console.WriteLine($"[调试] ? 变量提取异常: {ex.Message}");
+                Console.WriteLine($"[调试] 堆栈跟踪: {ex.StackTrace}");
+            }
+        }
     }
 
     // 默认兼容旧调用
@@ -650,7 +763,16 @@ public sealed class TestExecutorPlugin
             variableName.ToUpper(),
             ToPascalCase(variableName),
             ToSnakeCase(variableName),
-            ToCamelCase(variableName)
+            ToCamelCase(variableName),
+            // 常见通用字段名（加密/签名工具等）
+            "result",
+            "value",
+            "data",
+            "cipherText",
+            "signature",
+            "hash",
+            "digest",
+            "token"
         };
 
         try

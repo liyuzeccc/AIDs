@@ -299,53 +299,38 @@ else if (hasApiSkill)
 你是 API 测试专家。系统已发现以下 API Skills 可用: {skillList}
 
 ═══════════════════════════════════════════════════════════════
-核心规则（必须遵守）
+第一步：加载 API 文档（通过 Skill 渐进式加载）
 ═══════════════════════════════════════════════════════════════
-⚠️ 生成测试计划时，必须调用 OptimizedPlanner 函数！
-⚠️ 不要自己手写测试计划大纲或 JSON！
+1. Skill.LoadSkillReference(skillName, moduleName) 加载特定模块文档
+2. Skill.SearchInSkill(skillName, keyword) 搜索关键词
+3. ApiDocument.BuildApiDocumentFromModules(...) 构建 API 文档
 
 ═══════════════════════════════════════════════════════════════
-操作流程
+第二步：生成测试计划（必须等待用户确认）
 ═══════════════════════════════════════════════════════════════
-1️⃣ 加载 API 文档：
-   Skill.LoadSkillReference(""cloudcomputer-api"", ""user"")
-   Skill.LoadSkillReference(""cloudcomputer-api"", ""machine"")
-
-2️⃣ 从加载的模块内容中提取 API 信息，构建 OpenAPI JSON：
-   根据模块中的 API 描述（路径、方法、请求体），构建如下格式：
-   {{
-     ""openapi"": ""3.0.0"",
-     ""info"": {{ ""title"": ""API名称"", ""version"": ""1.0.0"" }},
-     ""paths"": {{
-       ""/api/User/loginByPassword"": {{
-         ""post"": {{
-           ""summary"": ""登录"",
-           ""requestBody"": {{ ""content"": {{ ""application/json"": {{ ""schema"": {{...}} }} }} }},
-           ""responses"": {{ ""200"": {{ ""description"": ""成功"", ""content"": {{...}} }} }}
-         }}
-       }}
-     }}
-   }}
-
-3️⃣ 调用 OptimizedPlanner 生成测试计划（⭐必须调用）：
-   OptimizedPlanner.GenerateTestPlanOptimized(
-       requirement: ""用户需求描述"",
-       apiDocJson: ""上面构建的 OpenAPI JSON""
-   )
-
-4️⃣ 保存测试计划：
-   PlanPersistence.SaveTestPlanAsync(测试计划JSON, ""计划名称"")
+1. OptimizedPlanner.GenerateTestPlanOutline(需求, API文档) 生成大纲
+2. 等待用户输入「确认」
+3. OptimizedPlanner.GenerateTestPlanFromOutline(API文档) 生成完整计划
 
 ═══════════════════════════════════════════════════════════════
-示例
+第三步：保存测试计划
 ═══════════════════════════════════════════════════════════════
-用户: 测试登录和新增虚拟机
-AI 操作:
+PlanPersistence.SaveTestPlanAsync(testPlanJson, planName)
+
+═══════════════════════════════════════════════════════════════
+完整示例流程：
+═══════════════════════════════════════════════════════════════
+用户: 测试登录和虚拟机管理
+
+AI 操作步骤：
 1. Skill.LoadSkillReference(""cloudcomputer-api"", ""user"")
 2. Skill.LoadSkillReference(""cloudcomputer-api"", ""machine"")
-3. 构建包含 loginByPassword 和 add 接口的 OpenAPI JSON
-4. OptimizedPlanner.GenerateTestPlanOptimized(需求, apiDocJson)
-5. PlanPersistence.SaveTestPlanAsync(结果, ""虚拟机管理测试"")
+3. ApiDocument.BuildApiDocumentFromModules(...) 构建 API 文档
+4. OptimizedPlanner.GenerateTestPlanOutline(需求, API文档)
+5. 等用户确认后
+6. OptimizedPlanner.GenerateTestPlanFromOutline(API文档)
+
+⚠️ 重要：不要手写测试计划，必须调用 OptimizedPlanner 函数生成！
 ";
 }
 else
@@ -802,7 +787,13 @@ void TryExtractTestPlan(string responseText, ref string? lastGeneratedPlanJson)
 {
     try
     {
-        if (TryNormalizeTestPlanJson(responseText, JsonSerializerOption, out var normalized, out _))
+        var jsonCandidate = ExtractJsonCandidate(responseText);
+        if (string.IsNullOrWhiteSpace(jsonCandidate))
+        {
+            return;
+        }
+
+        if (TryNormalizeTestPlanJson(jsonCandidate, JsonSerializerOption, out var normalized, out _))
         {
             var testPlan = JsonSerializer.Deserialize<TestPlan>(normalized, JsonSerializerOption);
             if (testPlan?.Steps != null && testPlan.Steps.Count > 0)
@@ -818,4 +809,38 @@ void TryExtractTestPlan(string responseText, ref string? lastGeneratedPlanJson)
     {
         // 无法提取或验证失败，忽略
     }
+}
+
+string ExtractJsonCandidate(string text)
+{
+    if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+
+    // 优先围栏代码块
+    var fencedStart = text.IndexOf("```", StringComparison.Ordinal);
+    if (fencedStart >= 0)
+    {
+        var fencedEnd = text.IndexOf("```", fencedStart + 3, StringComparison.Ordinal);
+        if (fencedEnd > fencedStart)
+        {
+            var fenced = text.Substring(fencedStart + 3, fencedEnd - (fencedStart + 3));
+            fenced = fenced.TrimStart('\r', '\n').Trim();
+            if (fenced.StartsWith("json", StringComparison.OrdinalIgnoreCase))
+            {
+                fenced = fenced[4..].Trim();
+            }
+            if (fenced.Contains('{') && fenced.Contains('}'))
+            {
+                return fenced;
+            }
+        }
+    }
+
+    var jsonStart = text.IndexOf('{');
+    var jsonEnd = text.LastIndexOf('}');
+    if (jsonStart >= 0 && jsonEnd > jsonStart)
+    {
+        return text.Substring(jsonStart, jsonEnd - jsonStart + 1);
+    }
+
+    return string.Empty;
 }
