@@ -149,7 +149,7 @@ API 端点列表：
             Log("阶段1", "正在调用 LLM 生成大纲...");
             Log("阶段1", $"Prompt 长度: {prompt.Length} 字符");
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(100));
             var result = await _kernel.InvokePromptAsync(prompt, new KernelArguments(), cancellationToken: cts.Token);
             var rawResult = result.ToString();
             Log("阶段1", $"LLM 原始返回长度: {rawResult.Length} 字符");
@@ -494,7 +494,7 @@ API 端点列表：
 
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(100));
             var result = await _kernel.InvokePromptAsync(prompt, new KernelArguments(), cancellationToken: cts.Token);
             var rawResult = result.ToString();
             Log("阶段3", $"LLM 原始返回长度: {rawResult.Length} 字符");

@@ -1,4 +1,5 @@
 <Solution>
   <Project Path="AIDs.Mcp.Crypto/AIDs.Mcp.Crypto.csproj" />
+  <Project Path="AIDs.MilvusTester/AIDs.MilvusTester.csproj" />
   <Project Path="AIDs/AIDs.csproj" />
 </Solution>

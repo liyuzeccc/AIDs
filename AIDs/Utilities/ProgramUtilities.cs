@@ -12,6 +12,23 @@ internal static class ProgramUtilities
         {
             config.VisionModel.ApiKey = ResolveEnv(config.VisionModel.ApiKey);
         }
+        if (config.EmbeddingModel != null)
+        {
+            config.EmbeddingModel.ApiKey = ResolveEnv(config.EmbeddingModel.ApiKey);
+            config.EmbeddingModel.Endpoint = ResolveEnv(config.EmbeddingModel.Endpoint);
+        }
+        if (config.Milvus != null)
+        {
+            config.Milvus.Endpoint = ResolveEnv(config.Milvus.Endpoint);
+            if (config.Milvus.Username != null)
+            {
+                config.Milvus.Username = ResolveEnv(config.Milvus.Username);
+            }
+            if (config.Milvus.Password != null)
+            {
+                config.Milvus.Password = ResolveEnv(config.Milvus.Password);
+            }
+        }
     }
 
     public static string ResolveEnv(string input)

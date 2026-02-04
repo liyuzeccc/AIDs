@@ -3,11 +3,12 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
 using NLog.Extensions.Logging;
+using Org.BouncyCastle.Crypto.Digests;
 using System.ComponentModel;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace AIDs.Mcp.Crypto;
+namespace AIds.Mcp.Crypto;
 
 /// <summary>
 /// Crypto MCP 服务器 - 使用 ModelContextProtocol 框架
@@ -83,7 +84,7 @@ public static class Program
         LogInfo($"  启动时间:   {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         LogInfo($"  进程 ID:    {Environment.ProcessId}");
         LogInfo($"  .NET 版本:  {Environment.Version}");
-        LogInfo($"  可用工具:   11 个");
+        LogInfo($"  可用工具:   13 个");
         LogInfo($"  日志目录:   ./Logs/");
         LogInfo("──────────────────────────────────────────────────────────");
         LogInfo("  等待客户端连接...");
@@ -114,6 +115,8 @@ public static class Program
               crypto.hmac_sha256    HMAC-SHA256 签名
               crypto.sha256         SHA256 哈希
               crypto.md5            MD5 哈希
+              crypto.sm3            SM3 哈希（中国国家密码标准）
+              crypto.hmac_sm3       HMAC-SM3 签名（中国国家密码标准）
               crypto.generate_key   生成随机密钥
               crypto.api_signature  生成 API 签名
               crypto.base64_encode  Base64 编码
@@ -167,6 +170,14 @@ public static class Program
                  计算 MD5 哈希值（仅用于兼容旧系统)
                  参数: content, format (可选)
 
+              📦 crypto.sm3
+                 计算 SM3 哈希值（中国国家密码标准）
+                 参数: content, format (可选)
+
+              📦 crypto.hmac_sm3
+                 使用 HMAC-SM3 对消息进行签名（中国国家密码标准）
+                 参数: message, key, format (可选)
+
               📦 crypto.generate_key
                  生成指定长度的随机密钥
                  参数: length (可选), format (可选)
@@ -191,7 +202,7 @@ public static class Program
                  将 URL 编码的文本解码
                  参数: text
 
-              共 11 个工具可用
+              共 13 个工具可用
             """);
     }
 
@@ -271,6 +282,19 @@ public static class Program
             var hash = SHA256.HashData(Encoding.UTF8.GetBytes("test"));
             var result = Convert.ToHexString(hash).ToLowerInvariant();
             if (!result.StartsWith("9f86d081")) throw new Exception("哈希结果不正确");
+        }, ref passed, ref failed);
+
+        // 测试 SM3
+        TestCase("SM3 哈希", () =>
+        {
+            var inputBytes = Encoding.UTF8.GetBytes("test");
+            var sm3Digest = new SM3Digest();
+            sm3Digest.BlockUpdate(inputBytes, 0, inputBytes.Length);
+            var hash = new byte[sm3Digest.GetDigestSize()];
+            sm3Digest.DoFinal(hash, 0);
+            var result = Convert.ToHexString(hash).ToLowerInvariant();
+            // SM3("test") 的预期值
+            if (!result.StartsWith("55e12e91")) throw new Exception("哈希结果不正确");
         }, ref passed, ref failed);
 
         // 测试 Base64
@@ -585,6 +609,44 @@ public class CryptoTools
             return new { success = false, error = ex.Message };
         }
     }
+     
+    [McpServerTool, Description("使用 HMAC-SM3 对消息进行签名（中国国家密码标准）")]
+    public async Task<object> HmacSm3Async(
+        [Description("要签名的消息")] string message,
+        [Description("HMAC密钥")] string key,
+        [Description("输出格式：base64 或 hex")] string format = "hex")
+    {
+        try
+        {
+            _logger.LogInformation("🔏 开始 HMAC-SM3 签名，消息长度: {MessageLen} 字符，格式: {Format}",
+                message.Length, format);
+
+            var keyBytes = Encoding.UTF8.GetBytes(key);
+            var messageBytes = Encoding.UTF8.GetBytes(message);
+
+            // 使用 BouncyCastle 的 HMac 和 SM3Digest
+            var hmac = new Org.BouncyCastle.Crypto.Macs.HMac(new SM3Digest());
+            hmac.Init(new Org.BouncyCastle.Crypto.Parameters.KeyParameter(keyBytes));
+            hmac.BlockUpdate(messageBytes, 0, messageBytes.Length);
+
+            var hash = new byte[hmac.GetMacSize()];
+            hmac.DoFinal(hash, 0);
+
+            var signature = format == "base64"
+                ? Convert.ToBase64String(hash)
+                : Convert.ToHexString(hash).ToLowerInvariant();
+
+            _logger.LogInformation("✅ HMAC-SM3 签名完成，签名长度: {SigLen} chars, 格式: {Format}",
+                signature.Length, format);
+
+            return new { success = true, signature, format, algorithm = "HMAC-SM3" };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ HMAC-SM3 签名失败");
+            return new { success = false, error = ex.Message };
+        }
+    }
 
     [McpServerTool, Description("生成指定长度的随机密钥")]
     public async Task<object> GenerateKeyAsync(
@@ -612,7 +674,7 @@ public class CryptoTools
         }
     }
 
-    [McpServerTool, Description("生成带时间戳的 API 签名")]
+    [McpServerTool, Description("生成带时间戈的 API 签名")]
     public async Task<object> ApiSignatureAsync(
         [Description("HTTP方法")] string method,
         [Description("请求路径")] string path,

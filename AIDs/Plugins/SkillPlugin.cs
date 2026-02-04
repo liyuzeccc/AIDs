@@ -1,12 +1,15 @@
+ï»¿using Grpc.Core;
+using Milvus.Client;
 using Microsoft.SemanticKernel;
 using System.ComponentModel;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Security.Cryptography;
 
 namespace AIDs.Plugins;
 
 /// <summary>
-/// Skill ÔªÊı¾İ
+/// Skill å…ƒæ•°æ®
 /// </summary>
 public sealed class SkillMetadata
 {
@@ -17,15 +20,24 @@ public sealed class SkillMetadata
 }
 
 /// <summary>
-/// ¶¯Ì¬ Skill ¹ÜÀíÆ÷ - Ö§³Ö½¥½øÊ½°´Ğè¼ÓÔØ Skills
+/// åŠ¨æ€ Skill ç®¡ç†å™¨ - æ”¯æŒæ¸è¿›å¼æŒ‰éœ€åŠ è½½ Skills
 /// </summary>
 public sealed class SkillManager
 {
     private readonly string _skillsBasePath;
     private readonly Dictionary<string, SkillMetadata> _skills = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _loadedContent = new(StringComparer.OrdinalIgnoreCase);
-    // Ö§³Ö LF ºÍ CRLF Á½ÖÖ»»ĞĞ¸ñÊ½
+    private MilvusSkillMatcher? _milvusMatcher;
+    private Func<string, Task<ReadOnlyMemory<float>>>? _embeddingGenerator;
+    // æ”¯æŒ LF å’Œ CRLF ä¸¤ç§æ¢è¡Œæ ¼å¼
     private static readonly Regex FrontmatterPattern = new(@"^---\s*[\r\n]+(.*?)[\r\n]+---\s*[\r\n]+", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Encoding GbkEncoding;
+
+    static SkillManager()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        GbkEncoding = Encoding.GetEncoding("GB18030");
+    }
 
     public SkillManager(string? skillsBasePath = null)
     {
@@ -35,15 +47,15 @@ public sealed class SkillManager
     }
 
     /// <summary>
-    /// É¨Ãè²¢¼ÓÔØËùÓĞ skill µÄÔªÊı¾İ
+    /// æ‰«æå¹¶åŠ è½½æ‰€æœ‰ skill çš„å…ƒæ•°æ®
     /// </summary>
     public async Task ScanSkillsAsync()
     {
         _skills.Clear();
-        
+
         if (!Directory.Exists(_skillsBasePath))
         {
-            Console.WriteLine($"[Skill] Skills Ä¿Â¼²»´æÔÚ: {_skillsBasePath}");
+            Console.WriteLine($"[Skill] Skills ç›®å½•ä¸å­˜åœ¨: {_skillsBasePath}");
             return;
         }
 
@@ -54,62 +66,62 @@ public sealed class SkillManager
 
             try
             {
-                var content = await File.ReadAllTextAsync(skillMdPath);
+                var content = await ReadAllTextWithEncodingAsync(skillMdPath);
                 var metadata = ParseSkillMetadata(content, skillDir);
-                
+
                 if (!string.IsNullOrEmpty(metadata.Name))
                 {
                     _skills[metadata.Name] = metadata;
-                    Console.WriteLine($"[Skill] ·¢ÏÖ: {metadata.Name} - {metadata.Description[..Math.Min(50, metadata.Description.Length)]}...");
+                    Console.WriteLine($"[Skill] å‘ç°: {metadata.Name} - {metadata.Description[..Math.Min(50, metadata.Description.Length)]}...");
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Skill] ½âÎöÊ§°Ü {skillDir}: {ex.Message}");
+                Console.WriteLine($"[Skill] è§£æå¤±è´¥ {skillDir}: {ex.Message}");
             }
         }
 
-        Console.WriteLine($"[Skill] ¹²·¢ÏÖ {_skills.Count} ¸ö skills");
+        Console.WriteLine($"[Skill] å…±å‘ç° {_skills.Count} ä¸ª skills");
     }
 
     /// <summary>
-    /// »ñÈ¡ËùÓĞÒÑ·¢ÏÖµÄ skills ÔªÊı¾İ
+    /// è·å–æ‰€æœ‰å·²å‘ç°çš„ skills å…ƒæ•°æ®
     /// </summary>
     public IReadOnlyDictionary<string, SkillMetadata> GetAllSkills() => _skills;
 
     /// <summary>
-    /// ¸ù¾İÓÃ»§ÒâÍ¼Æ¥Åä×îÏà¹ØµÄ skill
+    /// æ ¹æ®ç”¨æˆ·æ„å›¾åŒ¹é…æœ€ç›¸å…³çš„ skill
     /// </summary>
     public SkillMetadata? MatchSkill(string userIntent)
     {
         var intentLower = userIntent.ToLowerInvariant();
-        var keywords = intentLower.Split(new[] { ' ', ',', '¡¢' }, StringSplitOptions.RemoveEmptyEntries);
-        
+        var keywords = intentLower.Split(new[] { ' ', ',', 'ã€' }, StringSplitOptions.RemoveEmptyEntries);
+
         SkillMetadata? bestMatch = null;
         int bestScore = 0;
-        
+
         foreach (var (name, skill) in _skills)
         {
             var descLower = skill.Description.ToLowerInvariant();
             var nameLower = name.ToLowerInvariant();
-            
+
             int score = 0;
-            
-            // ÍêÕûÃû³ÆÆ¥Åä£¨×î¸ßÓÅÏÈ¼¶£©
+
+            // å®Œæ•´åç§°åŒ¹é…ï¼ˆæœ€é«˜ä¼˜å…ˆçº§ï¼‰
             if (nameLower.Contains(intentLower) || intentLower.Contains(nameLower))
             {
                 score += 100;
             }
-            
-            // ¹Ø¼ü´ÊÆ¥Åä
+
+            // å…³é”®è¯åŒ¹é…
             foreach (var keyword in keywords)
             {
                 if (nameLower.Contains(keyword)) score += 10;
                 if (descLower.Contains(keyword)) score += 5;
             }
-            
-            // ÌØ¶¨ÁìÓò¹Ø¼ü´Ê¼ÓÈ¨
-            var domainKeywords = new[] { "api", "ÔÆµçÄÔ", "ĞéÄâ»ú", "machine", "user", "µÇÂ¼", "×éÖ¯", "»ú·¿" };
+
+            // ç‰¹å®šé¢†åŸŸå…³é”®è¯åŠ æƒ
+            var domainKeywords = new[] { "api", "äº‘ç”µè„‘", "è™šæ‹Ÿæœº", "machine", "user", "ç™»å½•", "ç»„ç»‡", "æœºæˆ¿" };
             foreach (var dk in domainKeywords)
             {
                 if (intentLower.Contains(dk) && (nameLower.Contains(dk) || descLower.Contains(dk)))
@@ -117,20 +129,20 @@ public sealed class SkillManager
                     score += 20;
                 }
             }
-            
+
             if (score > bestScore)
             {
                 bestScore = score;
                 bestMatch = skill;
             }
         }
-        
-        // Ö»ÓĞ·ÖÊı´ïµ½ãĞÖµ²Å·µ»ØÆ¥Åä
+
+        // åªæœ‰åˆ†æ•°è¾¾åˆ°é˜ˆå€¼æ‰è¿”å›åŒ¹é…
         return bestScore >= 5 ? bestMatch : null;
     }
 
     /// <summary>
-    /// ¼ÓÔØ skill µÄÍêÕû SKILL.md ÄÚÈİ
+    /// åŠ è½½ skill çš„å®Œæ•´ SKILL.md å†…å®¹
     /// </summary>
     public async Task<string> LoadSkillContentAsync(string skillName)
     {
@@ -141,18 +153,18 @@ public sealed class SkillManager
 
         if (!_skills.TryGetValue(skillName, out var skill))
         {
-            return $"Skill '{skillName}' ²»´æÔÚ";
+            return $"Skill '{skillName}' ä¸å­˜åœ¨";
         }
 
         var skillMdPath = Path.Combine(skill.SkillPath, "SKILL.md");
         if (!File.Exists(skillMdPath))
         {
-            return $"Skill ÎÄ¼ş²»´æÔÚ: {skillMdPath}";
+            return $"Skill æ–‡ä»¶ä¸å­˜åœ¨: {skillMdPath}";
         }
 
-        var content = await File.ReadAllTextAsync(skillMdPath);
-        
-        // ÒÆ³ı frontmatter£¬Ö»·µ»ØÕıÎÄ
+        var content = await ReadAllTextWithEncodingAsync(skillMdPath);
+
+        // ç§»é™¤ frontmatterï¼Œåªè¿”å›æ­£æ–‡
         var match = FrontmatterPattern.Match(content);
         if (match.Success)
         {
@@ -161,23 +173,23 @@ public sealed class SkillManager
 
         _loadedContent[skillName] = content;
         skill.IsLoaded = true;
-        
+
         return content;
     }
 
     /// <summary>
-    /// ¼ÓÔØ skill µÄÒıÓÃÎÄ¼ş
+    /// åŠ è½½ skill çš„å¼•ç”¨æ–‡ä»¶
     /// </summary>
     public async Task<string> LoadSkillReferenceAsync(string skillName, string referenceName)
     {
         if (!_skills.TryGetValue(skillName, out var skill))
         {
-            return $"Skill '{skillName}' ²»´æÔÚ";
+            return $"Skill '{skillName}' ä¸å­˜åœ¨";
         }
 
         var referencesPath = Path.Combine(skill.SkillPath, "references");
-        
-        // Èç¹ûÃ»ÓĞÀ©Õ¹Ãû£¬Ìí¼Ó .md
+
+        // å¦‚æœæ²¡æœ‰æ‰©å±•åï¼Œæ·»åŠ  .md
         if (!Path.HasExtension(referenceName))
         {
             referenceName += ".md";
@@ -186,21 +198,21 @@ public sealed class SkillManager
         var refPath = Path.Combine(referencesPath, referenceName);
         if (!File.Exists(refPath))
         {
-            // ³¢ÊÔÁĞ³ö¿ÉÓÃµÄÒıÓÃÎÄ¼ş
+            // å°è¯•åˆ—å‡ºå¯ç”¨çš„å¼•ç”¨æ–‡ä»¶
             if (Directory.Exists(referencesPath))
             {
                 var available = Directory.GetFiles(referencesPath, "*.md")
                     .Select(Path.GetFileNameWithoutExtension);
-                return $"ÒıÓÃÎÄ¼ş '{referenceName}' ²»´æÔÚ¡£¿ÉÓÃ: {string.Join(", ", available)}";
+                return $"å¼•ç”¨æ–‡ä»¶ '{referenceName}' ä¸å­˜åœ¨ã€‚å¯ç”¨: {string.Join(", ", available)}";
             }
-            return $"ÒıÓÃÎÄ¼ş²»´æÔÚ: {refPath}";
+            return $"å¼•ç”¨æ–‡ä»¶ä¸å­˜åœ¨: {refPath}";
         }
 
-        return await File.ReadAllTextAsync(refPath);
+        return await ReadAllTextWithEncodingAsync(refPath);
     }
 
     /// <summary>
-    /// ÁĞ³ö skill µÄËùÓĞÒıÓÃÎÄ¼ş
+    /// åˆ—å‡º skill çš„æ‰€æœ‰å¼•ç”¨æ–‡ä»¶
     /// </summary>
     public string[] ListSkillReferences(string skillName)
     {
@@ -223,23 +235,23 @@ public sealed class SkillManager
     }
 
     /// <summary>
-    /// ÔÚ skill ÒıÓÃÎÄ¼şÖĞËÑË÷
+    /// åœ¨ skill å¼•ç”¨æ–‡ä»¶ä¸­æœç´¢
     /// </summary>
     public async Task<string> SearchInSkillAsync(string skillName, string keyword)
     {
         if (!_skills.TryGetValue(skillName, out var skill))
         {
-            return $"Skill '{skillName}' ²»´æÔÚ";
+            return $"Skill '{skillName}' ä¸å­˜åœ¨";
         }
 
         var referencesPath = Path.Combine(skill.SkillPath, "references");
         if (!Directory.Exists(referencesPath))
         {
-            return "´Ë skill Ã»ÓĞÒıÓÃÎÄ¼ş";
+            return "æ­¤ skill æ²¡æœ‰å¼•ç”¨æ–‡ä»¶";
         }
 
         var results = new StringBuilder();
-        results.AppendLine($"# ÔÚ {skillName} ÖĞËÑË÷: \"{keyword}\"");
+        results.AppendLine($"# åœ¨ {skillName} ä¸­æœç´¢: \"{keyword}\"");
         results.AppendLine();
 
         var pattern = new Regex(Regex.Escape(keyword), RegexOptions.IgnoreCase);
@@ -247,9 +259,9 @@ public sealed class SkillManager
 
         foreach (var file in Directory.GetFiles(referencesPath, "*.md"))
         {
-            var content = await File.ReadAllTextAsync(file);
+            var content = await ReadAllTextWithEncodingAsync(file);
             var fileName = Path.GetFileNameWithoutExtension(file);
-            
+
             var lines = content.Split('\n');
             for (int i = 0; i < lines.Length; i++)
             {
@@ -260,22 +272,37 @@ public sealed class SkillManager
                     results.AppendLine(context);
                     results.AppendLine();
                     foundCount++;
-                    break; // Ã¿¸öÎÄ¼şÖ»ÏÔÊ¾µÚÒ»¸öÆ¥Åä
+                    break; // æ¯ä¸ªæ–‡ä»¶åªæ˜¾ç¤ºç¬¬ä¸€ä¸ªåŒ¹é…
                 }
             }
         }
 
         if (foundCount == 0)
         {
-            results.AppendLine("Î´ÕÒµ½Æ¥ÅäÄÚÈİ");
+            results.AppendLine("æœªæ‰¾åˆ°åŒ¹é…å†…å®¹");
         }
         else
         {
             results.AppendLine($"---");
-            results.AppendLine($"ÔÚ {foundCount} ¸öÎÄ¼şÖĞÕÒµ½Æ¥Åä");
+            results.AppendLine($"åœ¨ {foundCount} ä¸ªæ–‡ä»¶ä¸­æ‰¾åˆ°åŒ¹é…");
         }
 
         return results.ToString();
+    }
+
+    private static async Task<string> ReadAllTextWithEncodingAsync(string path)
+    {
+        try
+        {
+            var utf8Text = await File.ReadAllTextAsync(path, Encoding.UTF8);
+            utf8Text = utf8Text.Contains('ï¿½')
+                ? await File.ReadAllTextAsync(path, GbkEncoding) : utf8Text;
+            return utf8Text;
+        }
+        catch (DecoderFallbackException)
+        {
+            return await File.ReadAllTextAsync(path, GbkEncoding);
+        }
     }
 
     private static string ExtractContext(string[] lines, int index, int contextLines)
@@ -293,14 +320,14 @@ public sealed class SkillManager
         if (!match.Success) return metadata;
 
         var yaml = match.Groups[1].Value;
-        
-        // ÖğĞĞ½âÎö YAML frontmatter£¨¸ü½¡×³µÄ·½Ê½£©
+
+        // é€è¡Œè§£æ YAML frontmatterï¼ˆæ›´å¥å£®çš„æ–¹å¼ï¼‰
         var lines = yaml.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-        
+
         foreach (var line in lines)
         {
             var trimmed = line.Trim();
-            
+
             if (trimmed.StartsWith("name:"))
             {
                 var value = trimmed[5..].Trim().Trim('\'', '"');
@@ -315,10 +342,176 @@ public sealed class SkillManager
 
         return metadata;
     }
+
+    public void SetMilvusMatcher(MilvusSkillMatcher matcher, Func<string, Task<ReadOnlyMemory<float>>> embeddingGenerator)
+    {
+        _milvusMatcher = matcher;
+        _embeddingGenerator = embeddingGenerator;
+    }
+
+    public async Task<SkillMetadata?> MatchSkillAsync(
+        string userIntent,
+        float minScore = 0.3f,
+        CancellationToken cancellationToken = default)
+    {
+        if (_milvusMatcher != null && _embeddingGenerator != null)
+        {
+            var result = await _milvusMatcher.MatchSkillAsync(userIntent, _embeddingGenerator, minScore, cancellationToken);
+            return result.Skill;
+        }
+
+        return MatchSkill(userIntent);
+    }
+
+    public MilvusSkillMatcher CreateMilvusMatcher(MilvusClient client, string collectionName, int vectorDimension)
+    {
+        return new MilvusSkillMatcher(this, client, collectionName, vectorDimension);
+    }
+}
+
+public sealed class MilvusSkillMatcher
+{
+    private readonly SkillManager _skillManager;
+    private readonly MilvusClient _client;
+    private readonly string _collectionName;
+    private readonly int _vectorDimension;
+    private readonly Dictionary<long, string> _skillIdMap = new();
+
+    public MilvusSkillMatcher(SkillManager skillManager, MilvusClient client, string collectionName, int vectorDimension)
+    {
+        _skillManager = skillManager;
+        _client = client;
+        _collectionName = collectionName;
+        _vectorDimension = vectorDimension;
+    }
+
+    public async Task EnsureCollectionAsync(CancellationToken cancellationToken = default)
+    {
+        var exists = await _client.HasCollectionAsync(_collectionName, cancellationToken: cancellationToken);
+        if (exists) return;
+
+        await _client.CreateCollectionAsync(
+            _collectionName,
+            new[]
+            {
+                FieldSchema.Create<long>("id", isPrimaryKey: true),
+                FieldSchema.CreateVarchar("name", 256),
+                FieldSchema.CreateVarchar("description", 1024),
+                FieldSchema.CreateFloatVector("embedding", _vectorDimension)
+            },
+            cancellationToken: cancellationToken);
+    }
+
+    public async Task IndexSkillsAsync(
+        Func<string, Task<ReadOnlyMemory<float>>> embeddingGenerator,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureCollectionAsync(cancellationToken);
+
+        var collection = _client.GetCollection(_collectionName);
+
+        var skills = _skillManager.GetAllSkills();
+        if (skills.Count == 0) return;
+
+        var ids = new List<long>();
+        var names = new List<string>();
+        var descriptions = new List<string>();
+        var embeddings = new List<ReadOnlyMemory<float>>();
+
+        foreach (var (name, skill) in skills)
+        {
+            var id = ComputeStableId(name);
+            _skillIdMap[id] = name;
+
+            var text = $"{name}: {skill.Description}";
+            var embedding = await embeddingGenerator(text);
+
+            ids.Add(id);
+            names.Add(name);
+            descriptions.Add(skill.Description);
+            embeddings.Add(embedding);
+        }
+
+        if (ids.Count > 0)
+        {
+            var idList = string.Join(',', ids);
+            await collection.DeleteAsync($"id in [{idList}]", cancellationToken: cancellationToken);
+        }
+
+        await collection.InsertAsync(
+            new FieldData[]
+            {
+                FieldData.Create("id", ids),
+                FieldData.Create("name", names),
+                FieldData.Create("description", descriptions),
+                FieldData.CreateFloatVector("embedding", embeddings)
+            },
+            cancellationToken: cancellationToken);
+
+        await collection.CreateIndexAsync(
+            "embedding",
+            IndexType.AutoIndex,
+            SimilarityMetricType.L2,
+            cancellationToken: cancellationToken);
+
+        await collection.LoadAsync(cancellationToken: cancellationToken);
+    }
+
+    public async Task<(SkillMetadata? Skill, float Score)> MatchSkillAsync(
+        string userIntent,
+        Func<string, Task<ReadOnlyMemory<float>>> embeddingGenerator,
+        float minScore = 0.3f,
+        CancellationToken cancellationToken = default)
+    {
+        var collection = _client.GetCollection(_collectionName);
+        var queryEmbedding = await embeddingGenerator(userIntent);
+
+        var searchParams = new SearchParameters
+        {
+            OutputFields = { "id", "name" }
+        };
+
+        var results = await collection.SearchAsync(
+            "embedding",
+            new[] { queryEmbedding },
+            SimilarityMetricType.L2,
+            limit: 1,
+            parameters: searchParams,
+            cancellationToken: cancellationToken);
+
+        var ids = results.Ids.LongIds;
+        if (ids.Count == 0 || results.Scores.Count == 0)
+        {
+            return (null, 0);
+        }
+
+        var score = results.Scores[0];
+        if (score < minScore)
+        {
+            return (null, score);
+        }
+
+        var id = ids[0];
+        if (!_skillIdMap.TryGetValue(id, out var skillName))
+        {
+            return (null, score);
+        }
+
+        var skills = _skillManager.GetAllSkills();
+        return skills.TryGetValue(skillName, out var skill)
+            ? (skill, score)
+            : (null, score);
+    }
+
+    private static long ComputeStableId(string name)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(name));
+        return BitConverter.ToInt64(bytes, 0);
+    }
 }
 
 /// <summary>
-/// Skill ²å¼ş - Ìá¹© Kernel Functions ¹© Agent ¶¯Ì¬·¢ÏÖºÍÊ¹ÓÃ Skills
+/// Skill æ’ä»¶ - æä¾› Kernel Functions ä¾› Agent åŠ¨æ€å‘ç°å’Œä½¿ç”¨ Skills
 /// </summary>
 public sealed class SkillPlugin
 {
@@ -329,104 +522,104 @@ public sealed class SkillPlugin
         _manager = manager;
     }
 
-    [KernelFunction, Description("ÁĞ³öËùÓĞ¿ÉÓÃµÄ Skills¡£ÔÚÖ´ĞĞ¸´ÔÓÈÎÎñÇ°µ÷ÓÃ´Ëº¯ÊıÁË½âÓĞÄÄĞ©×¨ÒµÖªÊ¶¿ÉÓÃ¡£")]
+    [KernelFunction, Description("åˆ—å‡ºæ‰€æœ‰å¯ç”¨çš„ Skillsã€‚åœ¨æ‰§è¡Œå¤æ‚ä»»åŠ¡å‰è°ƒç”¨æ­¤å‡½æ•°äº†è§£æœ‰å“ªäº›ä¸“ä¸šçŸ¥è¯†å¯ç”¨ã€‚")]
     public string ListSkills()
     {
         var skills = _manager.GetAllSkills();
-        
+
         if (skills.Count == 0)
         {
-            return "Ã»ÓĞ·¢ÏÖÈÎºÎ Skills¡£";
+            return "æ²¡æœ‰å‘ç°ä»»ä½• Skillsã€‚";
         }
 
         var sb = new StringBuilder();
-        sb.AppendLine("# ¿ÉÓÃ Skills");
+        sb.AppendLine("# å¯ç”¨ Skills");
         sb.AppendLine();
-        sb.AppendLine("| SkillÃû³Æ | ÃèÊö | ×´Ì¬ |");
+        sb.AppendLine("| Skillåç§° | æè¿° | çŠ¶æ€ |");
         sb.AppendLine("|-----------|------|------|");
-        
+
         foreach (var (name, skill) in skills.OrderBy(s => s.Key))
         {
-            var status = skill.IsLoaded ? "? ÒÑ¼ÓÔØ" : "¡ğ Î´¼ÓÔØ";
-            var desc = skill.Description.Length > 80 
-                ? skill.Description[..77] + "..." 
+            var status = skill.IsLoaded ? "? å·²åŠ è½½" : "â—‹ æœªåŠ è½½";
+            var desc = skill.Description.Length > 80
+                ? skill.Description[..77] + "..."
                 : skill.Description;
             sb.AppendLine($"| {name} | {desc} | {status} |");
         }
 
         sb.AppendLine();
-        sb.AppendLine("Ê¹ÓÃ `LoadSkill(skillName)` ¼ÓÔØÌØ¶¨ Skill µÄÍêÕûÎÄµµ¡£");
-        
+        sb.AppendLine("ä½¿ç”¨ `LoadSkill(skillName)` åŠ è½½ç‰¹å®š Skill çš„å®Œæ•´æ–‡æ¡£ã€‚");
+
         return sb.ToString();
     }
 
-    [KernelFunction, Description("¸ù¾İÓÃ»§ÒâÍ¼×Ô¶¯Æ¥Åä²¢¼ÓÔØ×îÏà¹ØµÄ Skill¡£·µ»Ø Skill µÄÍêÕûÖ¸ÄÏ¡£")]
+    [KernelFunction, Description("æ ¹æ®ç”¨æˆ·æ„å›¾è‡ªåŠ¨åŒ¹é…å¹¶åŠ è½½æœ€ç›¸å…³çš„ Skillã€‚è¿”å› Skill çš„å®Œæ•´æŒ‡å—ã€‚")]
     public async Task<string> MatchAndLoadSkill(
-        [Description("ÓÃ»§µÄÒâÍ¼»òĞèÇóÃèÊö£¬Èç£ºÔÆµçÄÔ¹ÜÀí¡¢API²âÊÔ¡¢ÓÃ»§µÇÂ¼")]
+        [Description("ç”¨æˆ·çš„æ„å›¾æˆ–éœ€æ±‚æè¿°ï¼Œå¦‚ï¼šäº‘ç”µè„‘ç®¡ç†ã€APIæµ‹è¯•ã€ç”¨æˆ·ç™»å½•")]
         string userIntent)
     {
-        var skill = _manager.MatchSkill(userIntent);
-        
+        var skill = await _manager.MatchSkillAsync(userIntent);
+
         if (skill == null)
         {
             var available = string.Join(", ", _manager.GetAllSkills().Keys);
-            return $"Î´ÕÒµ½Æ¥Åä \"{userIntent}\" µÄ Skill¡£¿ÉÓÃ: {available}";
+            return $"æœªæ‰¾åˆ°åŒ¹é… \"{userIntent}\" çš„ Skillã€‚å¯ç”¨: {available}";
         }
 
         var content = await _manager.LoadSkillContentAsync(skill.Name);
-        return $"# ÒÑ¼ÓÔØ Skill: {skill.Name}\n\n{content}";
+        return $"# å·²åŠ è½½ Skill: {skill.Name}\n\n{content}";
     }
 
-    [KernelFunction, Description("¼ÓÔØÖ¸¶¨ Skill µÄÍêÕûÎÄµµ£¨SKILL.md ÄÚÈİ£©")]
+    [KernelFunction, Description("åŠ è½½æŒ‡å®š Skill çš„å®Œæ•´æ–‡æ¡£ï¼ˆSKILL.md å†…å®¹ï¼‰")]
     public async Task<string> LoadSkill(
-        [Description("Skill Ãû³Æ")]
+        [Description("Skill åç§°")]
         string skillName)
     {
         return await _manager.LoadSkillContentAsync(skillName);
     }
 
-    [KernelFunction, Description("ÁĞ³ö Skill µÄËùÓĞÒıÓÃÎÄµµ¡£ÓÃÓÚÁË½â Skill °üº¬ÄÄĞ©ÏêÏ¸ÎÄµµ¡£")]
+    [KernelFunction, Description("åˆ—å‡º Skill çš„æ‰€æœ‰å¼•ç”¨æ–‡æ¡£ã€‚ç”¨äºäº†è§£ Skill åŒ…å«å“ªäº›è¯¦ç»†æ–‡æ¡£ã€‚")]
     public string ListSkillReferences(
-        [Description("Skill Ãû³Æ")]
+        [Description("Skill åç§°")]
         string skillName)
     {
         var refs = _manager.ListSkillReferences(skillName);
-        
+
         if (refs.Length == 0)
         {
-            return $"Skill '{skillName}' Ã»ÓĞÒıÓÃÎÄµµ";
+            return $"Skill '{skillName}' æ²¡æœ‰å¼•ç”¨æ–‡æ¡£";
         }
 
         var sb = new StringBuilder();
-        sb.AppendLine($"# {skillName} µÄÒıÓÃÎÄµµ");
+        sb.AppendLine($"# {skillName} çš„å¼•ç”¨æ–‡æ¡£");
         sb.AppendLine();
-        
+
         foreach (var r in refs)
         {
             sb.AppendLine($"- {r}");
         }
-        
+
         sb.AppendLine();
-        sb.AppendLine("Ê¹ÓÃ `LoadSkillReference(skillName, referenceName)` ¼ÓÔØÌØ¶¨ÎÄµµ¡£");
-        
+        sb.AppendLine("ä½¿ç”¨ `LoadSkillReference(skillName, referenceName)` åŠ è½½ç‰¹å®šæ–‡æ¡£ã€‚");
+
         return sb.ToString();
     }
 
-    [KernelFunction, Description("°´Ğè¼ÓÔØ Skill µÄÌØ¶¨ÒıÓÃÎÄµµ¡£ÓÃÓÚ»ñÈ¡ÏêÏ¸µÄ API¡¢Ä£Ê½»òÖ¸ÄÏ¡£")]
+    [KernelFunction, Description("æŒ‰éœ€åŠ è½½ Skill çš„ç‰¹å®šå¼•ç”¨æ–‡æ¡£ã€‚ç”¨äºè·å–è¯¦ç»†çš„ APIã€æ¨¡å¼æˆ–æŒ‡å—ã€‚")]
     public async Task<string> LoadSkillReference(
-        [Description("Skill Ãû³Æ")]
+        [Description("Skill åç§°")]
         string skillName,
-        [Description("ÒıÓÃÎÄµµÃû³Æ£¨²»ĞèÒª .md À©Õ¹Ãû£©")]
+        [Description("å¼•ç”¨æ–‡æ¡£åç§°ï¼ˆä¸éœ€è¦ .md æ‰©å±•åï¼‰")]
         string referenceName)
     {
         return await _manager.LoadSkillReferenceAsync(skillName, referenceName);
     }
 
-    [KernelFunction, Description("ÔÚ Skill µÄÒıÓÃÎÄµµÖĞËÑË÷¹Ø¼ü´Ê")]
+    [KernelFunction, Description("åœ¨ Skill çš„å¼•ç”¨æ–‡æ¡£ä¸­æœç´¢å…³é”®è¯")]
     public async Task<string> SearchInSkill(
-        [Description("Skill Ãû³Æ")]
+        [Description("Skill åç§°")]
         string skillName,
-        [Description("ËÑË÷¹Ø¼ü´Ê")]
+        [Description("æœç´¢å…³é”®è¯")]
         string keyword)
     {
         return await _manager.SearchInSkillAsync(skillName, keyword);

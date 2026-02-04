@@ -4,10 +4,16 @@ using AIDs.Testing.Models;
 using AIDs.Testing.Plugins;
 using AIDs.Testing.Services;
 using AIDs.Utilities;
+using Grpc.Core;
+using Milvus.Client;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.ChatCompletion;
 using Microsoft.SemanticKernel.Connectors.OpenAI;
+using OpenAI;
+using OpenAI.Embeddings;
+using System.ClientModel;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -76,6 +82,11 @@ var mainEndpoint = agentConfig.MainModel.Endpoint;
 var visionModelId = agentConfig.VisionModel?.ModelId ?? "qwen-vl-plus";
 var visionApiKey = agentConfig.VisionModel?.ApiKey ?? "";
 
+var embeddingModelId = agentConfig.EmbeddingModel?.ModelId ?? "";
+var embeddingApiKey = agentConfig.EmbeddingModel?.ApiKey ?? "";
+var embeddingEndpoint = agentConfig.EmbeddingModel?.Endpoint ?? "";
+var embeddingEnabled = agentConfig.EmbeddingModel?.Enabled == true;
+
 LogSuccess("配置", "配置加载完成");
 LogInfo("配置", $"工作目录: {Directory.GetCurrentDirectory()}");
 
@@ -114,6 +125,25 @@ builder.AddOpenAIChatCompletion(
     endpoint: new Uri(mainEndpoint)
 );
 
+if (embeddingEnabled && !string.IsNullOrWhiteSpace(embeddingModelId) && !string.IsNullOrWhiteSpace(embeddingEndpoint))
+{
+    var embeddingClientOptions = new OpenAIClientOptions
+    {
+        Endpoint = new Uri(embeddingEndpoint)
+    };
+    var embeddingClient = new OpenAIClient(
+        new ApiKeyCredential(string.IsNullOrWhiteSpace(embeddingApiKey) ? "ollama" : embeddingApiKey),
+        embeddingClientOptions);
+    var embeddingGenerator = embeddingClient.GetEmbeddingClient(embeddingModelId);
+    Func<string, Task<ReadOnlyMemory<float>>> embeddingFunc = async text =>
+    {
+        var embedding = await embeddingGenerator.GenerateEmbeddingAsync(text);
+        return embedding.Value.ToFloats();
+    };
+
+    builder.Services.AddSingleton(embeddingFunc);
+}
+
 var kernel = builder.Build();
 LogSuccess("Kernel", $"主模型已就绪 - {mainModelId}");
 
@@ -124,6 +154,38 @@ LogInfo("插件", "开始加载插件...");
 Console.WriteLine();
 
 var pluginManager = await PluginManager.CreateAsync(kernel, agentConfig);
+
+if (pluginManager.SkillManager != null && embeddingEnabled && !string.IsNullOrWhiteSpace(embeddingModelId))
+{
+    var milvusConfig = agentConfig.Milvus;
+    if (milvusConfig?.Enabled == true && !string.IsNullOrWhiteSpace(milvusConfig.Endpoint) && milvusConfig.VectorDimension > 0)
+    {
+        var scheme = milvusConfig.UseSsl ? "https" : "http";
+        var endpointUri = new Uri($"{scheme}://{milvusConfig.Endpoint}:{milvusConfig.Port}");
+        var milvusClient = new MilvusClient(
+            endpointUri,
+            milvusConfig.Username ?? string.Empty,
+            milvusConfig.Password ?? string.Empty,
+            milvusConfig.Database,
+            default(CallOptions),
+            loggerFactory: null);
+
+        var matcher = pluginManager.SkillManager.CreateMilvusMatcher(
+            milvusClient,
+            milvusConfig.SkillCollection,
+            milvusConfig.VectorDimension);
+
+        var embeddingFunc = kernel.GetRequiredService<Func<string, Task<ReadOnlyMemory<float>>>>();
+        pluginManager.SkillManager.SetMilvusMatcher(matcher, embeddingFunc);
+
+        await matcher.IndexSkillsAsync(embeddingFunc);
+        LogSuccess("Skill", $"Milvus 向量索引已完成: {milvusConfig.SkillCollection}");
+    }
+    else if (milvusConfig?.Enabled == true)
+    {
+        LogWarn("Skill", "Milvus 已启用但配置不完整，跳过向量索引");
+    }
+}
 
 Console.WriteLine();
 
